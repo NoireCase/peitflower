@@ -1,0 +1,111 @@
+.pf-more {
+  max-width: 880px;
+  margin: 0 auto;
+}
+
+.pf-more-head {
+  padding: 4px 0 6px;
+}
+
+.pf-more-kicker {
+  color: #2d7654;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+}
+
+.pf-more-head h1 {
+  margin: 6px 0 8px;
+  font-size: 26px;
+  letter-spacing: -0.02em;
+}
+
+.pf-more-head p {
+  margin: 0;
+  max-width: 640px;
+  color: #64796d;
+  font-size: 13.5px;
+  line-height: 1.65;
+}
+
+.pf-more-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.pf-more-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+  padding: 16px;
+  text-align: left;
+  color: inherit;
+  background: #fff;
+  border: 1px solid #dce4db;
+  border-radius: 14px;
+  box-shadow: 0 2px 10px rgba(32, 62, 52, 0.03);
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
+}
+
+.pf-more-card:hover {
+  border-color: #a9c7b2;
+  box-shadow: 0 6px 18px rgba(32, 62, 52, 0.07);
+  transform: translateY(-1px);
+}
+
+.pf-more-card > svg {
+  flex: none;
+  margin: 4px 0 0 auto;
+  color: #84a091;
+}
+
+.pf-more-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  color: #21704b;
+  background: #e9f4ed;
+  border-radius: 11px;
+}
+
+.pf-more-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #6c8075;
+}
+
+.pf-more-card-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.pf-more-card-head strong {
+  color: #203e34;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.pf-more-card-head em {
+  padding: 1px 6px;
+  color: #527363;
+  font-size: 10.5px;
+  font-style: normal;
+  background: #f0f5ef;
+  border-radius: 5px;
+}
+
+@media (max-width: 680px) {
+  .pf-more-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

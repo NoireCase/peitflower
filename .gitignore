@@ -1,0 +1,13 @@
+node_modules/
+dist/
+coverage/
+.vite/
+*.tsbuildinfo
+.DS_Store
+
+# 本地参考与私人测试文件
+MaaPetit/
+我的花田.local/
+*.local
+*.zip
+empty.txt

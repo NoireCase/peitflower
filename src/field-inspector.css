@@ -1,0 +1,327 @@
+/* MaaPetit 级单块田详解 & 判定热力视图（.pffi-* 前缀隔离） */
+
+.pffi {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: #DCE9C5;
+  border-radius: 22px;
+  padding: 12px 14px;
+  gap: 10px;
+  overflow: hidden;
+  box-shadow: inset 0 0 0 2px rgba(138, 184, 88, 0.25);
+}
+
+.pffi-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.pffi-head-left,
+.pffi-head-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.pffi-back {
+  min-height: 30px;
+  padding: 0 12px;
+  background: #FAF7EE;
+  color: #38352F;
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.pffi-title {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.pffi-title strong {
+  font-size: 15px;
+  color: #38352F;
+}
+
+.pffi-title span {
+  font-size: 12px;
+  color: #4E6A2D;
+  font-weight: 600;
+}
+
+.pffi-modes {
+  display: inline-flex;
+  gap: 3px;
+  padding: 3px;
+  background: rgba(250, 247, 238, 0.85);
+  border-radius: 999px;
+}
+
+.pffi-modes button {
+  min-height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: transparent;
+  color: #5E594C;
+  font-size: 12.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.pffi-modes button[aria-pressed='true'] {
+  background: #FFFFFF;
+  color: #38352F;
+  box-shadow: 0 2px 6px rgba(56, 53, 47, 0.12);
+}
+
+.pffi-ramp-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(250, 247, 238, 0.9);
+  font-size: 11px;
+  font-weight: 700;
+  color: #4A463B;
+}
+
+.pffi-ramp {
+  display: block;
+  width: 72px;
+  height: 9px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #F6C060, #B94344, #78214B);
+}
+
+.pffi-goals {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 8px 12px;
+  background: rgba(250, 247, 238, 0.92);
+  border-radius: 16px;
+}
+
+.pffi-goals-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: #7D7868;
+  white-space: nowrap;
+}
+
+.pffi-goals-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pffi-goal-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px 3px 5px;
+  background: #EFECE0;
+  border-radius: 999px;
+  font-size: 12px;
+}
+
+.pffi-goal-chip b {
+  color: #38352F;
+}
+
+.pffi-goal-chip small {
+  color: #7D7868;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.pffi-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 4px 2px;
+}
+
+.pffi-bed {
+  background: rgba(250, 247, 238, 0.52);
+  border-radius: 20px;
+  padding: 10px 12px 12px 8px;
+  border: 2px dashed rgba(94, 135, 53, 0.45);
+}
+
+.pffi-bed.is-closed {
+  border-style: solid;
+  border-color: rgba(74, 70, 59, 0.32);
+}
+
+.pffi-grid {
+  display: grid;
+  gap: 4px;
+  align-items: stretch;
+}
+
+.pffi-axis {
+  display: grid;
+  place-items: center;
+  color: #4E6A2D;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.pffi-halo {
+  aspect-ratio: 1 / 1;
+  border-radius: 8px;
+  background: rgba(138, 184, 88, 0.28);
+  color: #4E6A2D;
+  font-size: 10px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+}
+
+.pffi-tile {
+  position: relative;
+  aspect-ratio: 1 / 1;
+  min-height: 0;
+  padding: 2px;
+  border: 0;
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  background: #FAF7EE;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.pffi-tile.is-obstacle {
+  background: #E2DFD2;
+  color: #948F7E;
+  cursor: default;
+}
+
+.pffi-tile.is-empty {
+  background: #FBF8EE;
+  color: #948F7E;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.pffi-tile.is-empty.is-spawn {
+  background: #E8F4D8;
+  color: #4A6A28;
+  box-shadow: inset 0 0 0 1.5px #7DAE4D;
+  border: 1px dashed #7DAE4D;
+}
+
+.pffi-tile.is-plant {
+  box-shadow: 0 1px 3px rgba(56, 53, 47, 0.1), inset 0 0 0 1px rgba(56, 53, 47, 0.12);
+}
+
+.pffi-tile.is-blocked {
+  box-shadow: inset 0 0 0 2px #C95B48;
+}
+
+.pffi-tile.is-selected {
+  outline: 2.5px solid #38352F;
+  outline-offset: 1px;
+  z-index: 2;
+}
+
+.pffi-bud-badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  font-style: normal;
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 1.25;
+  padding: 0 3px;
+  border-radius: 4px;
+  background: #F0C654;
+  color: #38352F;
+}
+
+.pffi-name-pill,
+.pffi-count-pill {
+  max-width: 100%;
+  padding: 0 3px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background: rgba(255, 253, 246, 0.9);
+  color: #38352F;
+}
+
+.pffi-count-pill {
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+}
+
+.pffi-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  background: rgba(250, 247, 238, 0.9);
+  border-radius: 14px;
+  font-size: 12px;
+}
+
+.pffi-foot-label {
+  font-weight: 700;
+  color: #7D7868;
+}
+
+.pffi-hist {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.pffi-bin {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pffi-bin em {
+  font-style: normal;
+  font-weight: 700;
+  color: #5E594C;
+}
+
+.pffi-bin i {
+  display: inline-block;
+  width: 28px;
+  height: 8px;
+  border-radius: 999px;
+}
+
+.pffi-bin b {
+  color: #38352F;
+  font-weight: 800;
+}

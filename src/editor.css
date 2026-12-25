@@ -1,0 +1,189 @@
+.pfe-root {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  color: #203e34;
+}
+.pfe-root *,
+.pfe-root *::before,
+.pfe-root *::after { box-sizing: border-box; }
+.pfe-root > .pfb { flex: 1 1 0; min-height: 0; }
+
+.pfe-toolbar {
+  position: relative;
+  z-index: 22;
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+  padding: 6px 8px;
+  background: #fff;
+  border: 1px solid #dce4db;
+  border-radius: 10px;
+}
+.pfe-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.pfe-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 9px;
+  color: #2d453b;
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1;
+  white-space: nowrap;
+  background: #fff;
+  border: 1px solid #d9e3d7;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.pfe-btn:hover:not(:disabled) { background: #f2f7f1; border-color: #bdd3c2; color: #174d36; }
+.pfe-btn:focus-visible,
+.pfe-select:focus-visible,
+.pfe-input:focus-visible { outline: 2px solid #216948; outline-offset: 1px; }
+.pfe-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.pfe-tool { border-color: transparent; background: #f3f7f2; }
+.pfe-tool.pfe-active,
+.pfe-edit-trigger.pfe-active { background: #e1efe8; border-color: #a6c9b4; color: #1b6042; font-weight: 600; }
+.pfe-edit-wrap { position: relative; }
+.pfe-edit-backdrop { position: fixed; inset: 0; z-index: 24; }
+.pfe-edit-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 26;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 292px;
+  padding: 8px;
+  background: #fff;
+  border: 1px solid #cfdacd;
+  border-radius: 10px;
+  box-shadow: 0 12px 30px rgba(30, 55, 42, 0.18);
+}
+.pfe-edit-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+.pfe-edit-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 7px;
+  color: #2d453b;
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.pfe-edit-item:hover:not(:disabled) { background: #f2f7f1; border-color: #d5e1d4; }
+.pfe-edit-item.pfe-active { background: #e1efe8; border-color: #a6c9b4; color: #1b6042; font-weight: 600; }
+.pfe-edit-item:disabled { opacity: 0.42; cursor: not-allowed; }
+.pfe-edit-sep { height: 1px; background: #e7eee6; }
+.pfe-edit-row { display: flex; align-items: center; gap: 6px; }
+.pfe-edit-label { color: #65786e; font-size: 11.5px; white-space: nowrap; }
+
+.pfe-options { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; font-size: 12px; color: #50645a; }
+.pfe-optiongroup { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.pfe-label { display: inline-flex; align-items: center; gap: 4px; color: #52675c; font-size: 12px; white-space: nowrap; }
+.pfe-count { color: #65796f; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+.pfe-select,
+.pfe-input {
+  height: 28px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0 6px;
+  color: #203e34;
+  font: inherit;
+  font-size: 12px;
+  background: #fff;
+  border: 1px solid #cfdacd;
+  border-radius: 8px;
+}
+.pfe-flower { width: 132px; }
+.pfe-name { width: 116px; }
+.pfe-select:disabled { color: #84948c; background: #f1f4f0; cursor: not-allowed; }
+.pfe-num { width: 54px; padding: 0 3px; text-align: center; appearance: textfield; -moz-appearance: textfield; }
+.pfe-num::-webkit-outer-spin-button,
+.pfe-num::-webkit-inner-spin-button { margin: 0; -webkit-appearance: none; }
+
+.pfe-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 110;
+  display: flex;
+  justify-content: flex-end;
+  background: rgba(24, 42, 34, 0.32);
+}
+.pfe-drawer {
+  display: flex;
+  flex-direction: column;
+  width: min(460px, 94vw);
+  height: 100%;
+  background: #fff;
+  border-left: 1px solid #dce4db;
+  box-shadow: -12px 0 36px rgba(24, 42, 34, 0.18);
+}
+.pfe-drawer-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 16px;
+  border-bottom: 1px solid #e6ede4;
+}
+.pfe-drawer-head h2 { margin: 0; color: #203e34; font-size: 16px; font-weight: 600; }
+.pfe-icon-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  color: #52675c;
+  background: #f5f8f4;
+  border: 1px solid #dce4db;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.pfe-icon-btn:hover { background: #e9f2ea; color: #203e34; }
+.pfe-drawer-body { flex: 1 1 0; min-height: 0; padding: 14px 16px 24px; overflow: auto; }
+
+.pfe-manage-body { display: grid; gap: 10px; min-width: 0; font-size: 12.5px; color: #50645a; }
+.pfe-manage-row,
+.pfe-expand { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.pfe-rowlabel { color: #203e34; font-weight: 600; }
+.pfe-empty { margin: 2px 0 0; color: #7a8c82; }
+.pfe-field-list { display: grid; }
+.pfe-field-item { display: grid; gap: 6px; min-width: 0; padding: 9px 0; border-top: 1px solid #e8efe6; }
+.pfe-field-item:first-child { padding-top: 2px; border-top: 0; }
+.pfe-field-head { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; min-width: 0; }
+.pfe-field-head strong { color: #203e34; font-size: 13px; }
+.pfe-field-meta { color: #788a80; font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.pfe-tag { padding: 1px 6px; color: #895d19; font-size: 11px; white-space: nowrap; background: #fbf0db; border-radius: 999px; }
+.pfe-field-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-left: auto; }
+.pfe-mini { height: 26px; padding: 0 8px; font-size: 12px; }
+.pfe-danger { color: #a63f32; }
+.pfe-danger:hover:not(:disabled) { color: #8d2f24; background: #fcf1ef; border-color: #e4bdb7; }
+.pfe-primary { color: #fff; background: #216948; border-color: #216948; }
+.pfe-primary:hover:not(:disabled) { color: #fff; background: #1a573c; border-color: #1a573c; }
