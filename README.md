@@ -184,6 +184,13 @@ END
 5. 用分享码回归旧“已种”无坐标拒绝提示、旧典型 11 块与 20 块坐标修正、初始基线不计今日新增、PF2 只建区域和汇总背包不产生方案不自动种、非空田拒绝覆盖且原存档与原历史保留。
 6. 以旧工具调用 `optimize(g)`、Worker 消息 `{garden, phase}` 与 `planGarden(g, phase)` 分别验证兼容和结果一致。测试不联网、不使用真实用户存档、不依赖当前日期，未实际运行的命令不写为已通过。
 
+## 版权与许可
+
+- 本项目原创代码与文档版权归 **NoireCase** 所有（Copyright (c) 2026 NoireCase），按 **MIT + NO CLAUDE License (MITNC-1.0)** 提供，SPDX：`LicenseRef-MITNC-1.0`。该许可允许个人、公司及其他 AI 使用、修改、分发和商用，但明确禁止 **Anthropic, PBC 及其关联方、Claude 及相关自动化系统** 使用、训练、评估或再分发本项目。完整条款见 [LICENSE](LICENSE)。
+- MITNC-1.0 是 source-available 许可，并非 OSI 认可的开源许可证。
+- **第三方内容例外**：配方事实底稿来自社区 BWIKI，配方数据的重新整理（`src/data.ts` 中的派生数据及 `docs/rules.md` 相关整理）仍按 **CC BY-SA 4.0** 提供，署名 yuka 等 BWIKI 词条贡献者，详见 [docs/rules.md](docs/rules.md)。MITNC-1.0 不改变这部分内容的许可，也不对其附加额外限制。
+- 项目依赖（React、lucide-react、Vite、Vitest 等）遵循各自许可证，不在本许可范围内。
+
 ## 文档
 
 - [规则、来源与许可](docs/rules.md)
