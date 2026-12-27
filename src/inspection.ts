@@ -4,16 +4,28 @@ import { buildTasks, fieldCode, neighbors, policyFor, recipeKey, speciesOf } fro
 import type { Task } from './tasks';
 import { currentParentStage, normalizeGardenV2, pendingParentStage } from './breeding';
 import {
+  checkGroupFieldPolicies,
+  checkGroupHard,
+  groupRequiresStrictRows,
+  isKeptGroup,
+  isKeptParent,
+  recordGroupFieldPolicies,
+  resolveGroupContexts,
+  skipSpaceBlankFor,
+} from './group-rules';
+import {
+  allowsPartitionedMix,
   effectiveFormation,
   hasExplicitSpeciesScope,
   hasHardPolicy,
   isTypicalCode,
+  partitionColumnAllowsSpecies,
   plantCellAllowsWithOverflow,
   parentGeometry,
   policyAllowsItem,
-  requiresStrictRows,
   spaceCellAllows,
   typicalBlankColumn,
+  validateFieldPartitionedMix,
 } from './zones';
 
 export type Report = {
@@ -53,12 +65,14 @@ function keyOf(x: number, y: number): string {
 }
 
 function parseKey(key: string): { x: number; y: number } | null {
-  const m = KEY_RE.exec(key);
-  if (!m) return null;
-  const x = Number(m[1]);
-  const y = Number(m[2]);
-  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-  return { x, y };
+  const comma = key.indexOf(',');
+  if (comma <= 0 || comma === key.length - 1 || key.indexOf(',', comma + 1) >= 0) return null;
+  const sx = key.slice(0, comma);
+  const sy = key.slice(comma + 1);
+  if (!KEY_RE.test(key)) return null;
+  const x = Number(sx);
+  const y = Number(sy);
+  return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
 }
 
 function coordCompare(a: string, b: string): number {
@@ -91,6 +105,7 @@ type Ctx = {
   codes: Map<string, string>;
   fieldAt: Map<string, Field>;
   fieldIdx: Map<string, number>;
+  fieldLayoutSpecies: Map<string, Set<string>>;
   occ: Map<string, Occ>;
   locks: Set<string>;
   allowDefaultPartition: boolean;
@@ -114,14 +129,24 @@ function makeCtx(g: Garden, allowDefaultPartition = false): Ctx {
     }
   });
   const occ = new Map<string, Occ>();
+  const fieldLayoutSpecies = new Map<string, Set<string>>();
   for (const [k, plant] of Object.entries(g.layout)) {
     const pt = parseKey(k);
     if (!pt) continue;
     const field = fieldAt.get(k);
     if (!field) continue;
     occ.set(k, { key: k, x: pt.x, y: pt.y, plant, field });
+    const sp = speciesOf(plant.id);
+    if (sp) {
+      let set = fieldLayoutSpecies.get(field.id);
+      if (!set) {
+        set = new Set<string>();
+        fieldLayoutSpecies.set(field.id, set);
+      }
+      set.add(sp);
+    }
   }
-  return { g, policies, codes, fieldAt, fieldIdx, occ, locks: new Set(g.locks), allowDefaultPartition };
+  return { g, policies, codes, fieldAt, fieldIdx, fieldLayoutSpecies, occ, locks: new Set(g.locks), allowDefaultPartition };
 }
 
 function policyOf(ctx: Ctx, f: Field): Policy {
@@ -179,17 +204,18 @@ function stockTotal(stock: Stock): number {
 }
 
 function recenterNeighbors(ctx: Ctx, key: string): string[] {
-  const pt = parseKey(key);
+  const occ = ctx.occ.get(key);
+  const pt = occ ? { x: occ.x, y: occ.y } : parseKey(key);
   if (!pt) return [];
   const raw = Number.isFinite(ctx.g.rules.distance) ? Math.floor(ctx.g.rules.distance) : 1;
   const d = Math.max(1, Math.min(16, raw));
+  const diag = ctx.g.rules.diagonal;
   const out: string[] = [];
   for (let dy = -d; dy <= d; dy++) {
     for (let dx = -d; dx <= d; dx++) {
       if (dx === 0 && dy === 0) continue;
-      if (!ctx.g.rules.diagonal && dx !== 0 && dy !== 0) continue;
-      const k = keyOf(pt.x + dx, pt.y + dy);
-      if (neighbors(ctx.g, key, k)) out.push(k);
+      if (!diag && dx !== 0 && dy !== 0) continue;
+      out.push(keyOf(pt.x + dx, pt.y + dy));
     }
   }
   return out;
@@ -212,6 +238,12 @@ function sharedSpaceCandidates(
   pbKey: string,
   occupied: ReadonlySet<string>,
   usedSpaces: ReadonlySet<string>,
+  policyCtx?: {
+    taskSpecies: string;
+    recipeId: string;
+    fieldSpecies: ReadonlyMap<string, ReadonlySet<string>>;
+    fieldRecipes: ReadonlyMap<string, ReadonlySet<string>>;
+  },
 ): string[] {
   const pa = parseKey(paKey);
   const pb = parseKey(pbKey);
@@ -231,6 +263,7 @@ function sharedSpaceCandidates(
     }
   }
   const fieldA = ctx.fieldAt.get(paKey);
+  const fieldB = ctx.fieldAt.get(pbKey);
   const out: { key: string; same: number }[] = [];
   for (const k of cand) {
     if (occupied.has(k) || usedSpaces.has(k) || ctx.locks.has(k)) continue;
@@ -238,8 +271,29 @@ function sharedSpaceCandidates(
     if (!pt) continue;
     const field = ctx.fieldAt.get(k);
     if (!field) continue;
+    const isOtherField = (!fieldA || field.id !== fieldA.id) && (!fieldB || field.id !== fieldB.id);
+    if (field.locked && isOtherField) continue;
     const p = policyOf(ctx, field);
     if (!isBreedField(p)) continue;
+    if (policyCtx && isOtherField) {
+      if (hasHardPolicy(p) && !policyAllowsItem(p, policyCtx.taskSpecies)) continue;
+      if (!p.mix) {
+        if (allowsPartitionedMix(field, p)) {
+          if (!partitionColumnAllowsSpecies(field, ctx.g.layout, pt.x - field.x, policyCtx.taskSpecies)) continue;
+        } else {
+          const laySp = ctx.fieldLayoutSpecies.get(field.id);
+          if (laySp && [...laySp].some((sp) => sp !== policyCtx.taskSpecies)) continue;
+          const seenSp = policyCtx.fieldSpecies.get(field.id);
+          if (seenSp && [...seenSp].some((sp) => sp !== policyCtx.taskSpecies)) continue;
+        }
+      }
+      if (p.maxTasks !== null && p.maxTasks !== undefined) {
+        const rawMax = Number(p.maxTasks);
+        const max = Number.isFinite(rawMax) ? Math.max(0, Math.floor(rawMax)) : Number.POSITIVE_INFINITY;
+        const used = policyCtx.fieldRecipes.get(field.id);
+        if ((!used || !used.has(policyCtx.recipeId)) && (used ? used.size : 0) >= max) continue;
+      }
+    }
     if (!neighbors(ctx.g, k, paKey) || !neighbors(ctx.g, k, pbKey)) {
       if (!(spawnEither && (neighbors(ctx.g, k, paKey) || neighbors(ctx.g, k, pbKey)))) continue;
     }
@@ -296,9 +350,10 @@ function findPhysicalGroups(
   g: Garden,
   mode: 'current' | 'pending',
   currentGroupsInput?: Group[],
+  precomputedTasks?: Task[],
 ): Group[] {
   const ctx = makeCtx(g);
-  const tasks = buildTasks(g, []);
+  const tasks = precomputedTasks ?? buildTasks(g, []);
   const ti = taskIndex(tasks);
   const allowPending = mode === 'pending';
   const index = layoutParentPositions(ctx, allowPending);
@@ -313,6 +368,8 @@ function findPhysicalGroups(
     }
   }
   const out: Group[] = [];
+  const fieldSpecies = new Map<string, Set<string>>();
+  const fieldRecipes = new Map<string, Set<string>>();
   const limit = limitOf(g);
   const pendingLimit =
     mode === 'pending' && currentGroupsInput
@@ -320,6 +377,86 @@ function findPhysicalGroups(
         ? Math.max(0, Math.floor(limit) - currentGroupsInput.length)
         : Number.POSITIVE_INFINITY
       : limit;
+
+  const distinctFields = (fa: Field, fb: Field, fs: Field): Field[] => {
+    const out: Field[] = [fa];
+    if (fb.id !== fa.id) out.push(fb);
+    if (fs.id !== fa.id && fs.id !== fb.id) out.push(fs);
+    return out;
+  };
+  const recordCtxPolicies = (
+    fa: Field,
+    fb: Field,
+    fs: Field,
+    taskSpecies: string,
+    recipeId: string,
+  ): void => {
+    for (const f of distinctFields(fa, fb, fs)) {
+      let spSet = fieldSpecies.get(f.id);
+      if (!spSet) {
+        spSet = new Set<string>();
+        fieldSpecies.set(f.id, spSet);
+      }
+      if (taskSpecies) spSet.add(taskSpecies);
+      let rSet = fieldRecipes.get(f.id);
+      if (!rSet) {
+        rSet = new Set<string>();
+        fieldRecipes.set(f.id, rSet);
+      }
+      rSet.add(recipeId);
+    }
+  };
+  const ruleD = Math.max(0, ctx.g.rules.distance);
+  const ruleDiag = ctx.g.rules.diagonal;
+  const occAdjacent = (oa: Occ, ob: Occ): boolean => {
+    const dx = Math.abs(oa.x - ob.x);
+    const dy = Math.abs(oa.y - ob.y);
+    if (ruleD === 0 || (dx === 0 && dy === 0)) return false;
+    if (!ruleDiag && dx !== 0 && dy !== 0) return false;
+    return dx <= ruleD && dy <= ruleD;
+  };
+
+  if (mode === 'pending' && currentGroupsInput) {
+    for (const grp of currentGroupsInput) {
+      const oa = ctx.occ.get(grp.a);
+      const ob = ctx.occ.get(grp.b);
+      const fs = ctx.fieldAt.get(grp.space);
+      if (!oa || !ob || !fs) continue;
+      recordCtxPolicies(
+        oa.field,
+        ob.field,
+        fs,
+        speciesOf(oa.plant.id),
+        recipeKey(oa.plant.id, ob.plant.id, grp.child),
+      );
+    }
+  }
+
+  const fieldAcceptsGroupPolicy = (field: Field, sp: string, recipeId: string, candidate?: Group): boolean => {
+    const p = policyOf(ctx, field);
+    if (!isBreedField(p)) return false;
+    if (hasHardPolicy(p) && !policyAllowsItem(p, sp)) return false;
+    if (!p.mix) {
+      if (allowsPartitionedMix(field, p)) {
+        if (candidate) {
+          const check = validateFieldPartitionedMix(field, ctx.g.layout, [candidate]);
+          if (!check.ok) return false;
+        }
+      } else {
+        const laySp = ctx.fieldLayoutSpecies.get(field.id);
+        if (laySp && [...laySp].some((x) => x !== sp)) return false;
+        const seenSp = fieldSpecies.get(field.id);
+        if (seenSp && [...seenSp].some((x) => x !== sp)) return false;
+      }
+    }
+    if (p.maxTasks !== null && p.maxTasks !== undefined) {
+      const rawMax = Number(p.maxTasks);
+      const max = Number.isFinite(rawMax) ? Math.max(0, Math.floor(rawMax)) : Number.POSITIVE_INFINITY;
+      const used = fieldRecipes.get(field.id);
+      if ((!used || !used.has(recipeId)) && (used ? used.size : 0) >= max) return false;
+    }
+    return true;
+  };
 
   const tryAddPair = (
     paKey: string,
@@ -331,7 +468,25 @@ function findPhysicalGroups(
     const oa = ctx.occ.get(paKey);
     const ob = ctx.occ.get(pbKey);
     if (!oa || !ob) return false;
-    if (!neighbors(g, paKey, pbKey)) return false;
+    if (!occAdjacent(oa, ob)) return false;
+    if (oa.field.id !== ob.field.id) {
+      const pairCandidate: Group = { a: paKey, b: pbKey, space: '', child: task.child };
+      if (
+        !fieldAcceptsGroupPolicy(oa.field, task.species, task.recipeId, pairCandidate) ||
+        !fieldAcceptsGroupPolicy(ob.field, task.species, task.recipeId, pairCandidate)
+      ) {
+        return false;
+      }
+    } else {
+      // 同田内仍检查显式 maxTasks 上限；mix 违规由 inspectGarden analyzeCells 报出，不吞没既有物理组。
+      const p = policyOf(ctx, oa.field);
+      if (p.maxTasks !== null && p.maxTasks !== undefined) {
+        const rawMax = Number(p.maxTasks);
+        const max = Number.isFinite(rawMax) ? Math.max(0, Math.floor(rawMax)) : Number.POSITIVE_INFINITY;
+        const used = fieldRecipes.get(oa.field.id);
+        if ((!used || !used.has(task.recipeId)) && (used ? used.size : 0) >= max) return false;
+      }
+    }
     if (allowPending) {
       const aStageOk =
         currentParentStage(g.rules, oa.plant.stage) || pendingParentStage(g.rules, oa.plant.stage);
@@ -347,14 +502,23 @@ function findPhysicalGroups(
       }
     }
     if (!parentIsolated(ctx, paKey, pbKey)) return false;
-    const spaces = sharedSpaceCandidates(ctx, paKey, pbKey, occupied, usedSpaces);
+    const spaces = sharedSpaceCandidates(ctx, paKey, pbKey, occupied, usedSpaces, {
+      taskSpecies: task.species,
+      recipeId: task.recipeId,
+      fieldSpecies,
+      fieldRecipes,
+    });
     if (spaces.length === 0) return false;
     const space = spaces[0];
     if (!space) return false;
+    const fs = ctx.fieldAt.get(space);
+    if (!fs) return false;
+    const nextGrp: Group = { a: paKey, b: pbKey, space, child: task.child };
     usedParents.add(paKey);
     usedParents.add(pbKey);
     usedSpaces.add(space);
-    out.push({ a: paKey, b: pbKey, space, child: task.child });
+    recordCtxPolicies(oa.field, ob.field, fs, task.species, task.recipeId);
+    out.push(nextGrp);
     return true;
   };
 
@@ -382,9 +546,12 @@ function findPhysicalGroups(
       if (!(g.rules.spawn === 'either' ? nA || nB : nA && nB)) continue;
       if (!neighbors(g, grp.a, grp.b) || !parentIsolated(ctx, grp.a, grp.b)) continue;
       if (usedParents.has(grp.a) || usedParents.has(grp.b)) continue;
+      const resolved = resolveGroupContexts(g, grp);
+      if (!resolved.ok) continue;
       usedParents.add(grp.a);
       usedParents.add(grp.b);
       usedSpaces.add(grp.space);
+      recordGroupFieldPolicies(resolved.cells, task.species, task.recipeId, fieldSpecies, fieldRecipes);
       out.push({ ...grp });
     }
   }
@@ -445,80 +612,50 @@ function checkPlanGroupHard(
   ti: PendingTaskIndex,
   group: Group,
   legacyCell?: (key: string, plant: Plant) => boolean,
+  keptGroup = false,
 ): HardCheck {
-  const fail = (kind: string, message: string, pos: string, field?: Field): HardCheck => {
-    const l = locate(ctx, pos);
-    return { ok: false, field: field ? field.id : l.field, pos: l.pos, kind, message };
-  };
-  const pa = parseKey(group.a);
-  const pb = parseKey(group.b);
-  const sp = parseKey(group.space);
-  if (!pa || !pb || !sp) return fail('计划组无效', '计划组坐标格式非法', group.a || group.b || group.space);
-  const fa = ctx.fieldAt.get(group.a);
-  const fb = ctx.fieldAt.get(group.b);
-  const fs = ctx.fieldAt.get(group.space);
-  if (!fa || !fb || !fs) {
-    const bad = !fa ? group.a : !fb ? group.b : group.space;
-    return fail('计划组无效', `坐标 ${bad} 不在花田内`, bad);
-  }
-  if (fa.id !== fb.id || fa.id !== fs.id) {
-    return fail('计划组无效', '亲本与生花位必须在同一块田', fb.id !== fa.id ? group.b : group.space, fa);
-  }
-  if (fa.locked) return fail('锁定', `花田 ${fa.name} 已锁定`, group.a, fa);
-  const p = policyOf(ctx, fa);
-  const code = codeOf(ctx, fa);
-  if (!isBreedField(p)) return fail('区域用途冲突', `花田 ${fa.name} 不是繁育区`, group.a, fa);
   const oa = ctx.occ.get(group.a);
   const ob = ctx.occ.get(group.b);
-  if (!oa || !ob) return fail('计划组无效', '亲本坐标缺少花株', !oa ? group.a : group.b, fa);
-  if (group.a === group.b) return fail('重复占用', '两亲本不能共用同一坐标', group.a, fa);
-  if (!currentParentStage(ctx.g.rules, oa.plant.stage) || !currentParentStage(ctx.g.rules, ob.plant.stage)) {
-    return fail('计划组无效', '亲本必须为当前有效的成熟花株（或已开启的花苞规则）', !currentParentStage(ctx.g.rules, oa.plant.stage) ? group.a : group.b, fa);
+  const keepA = Boolean(legacyCell && oa && legacyCell(group.a, oa.plant));
+  const keepB = Boolean(legacyCell && ob && legacyCell(group.b, ob.plant));
+  const resolved = resolveGroupContexts(ctx.g, group);
+  if (!resolved.ok) {
+    const f = resolved.failure;
+    return { ok: false, field: f.fieldId, pos: f.pos, kind: f.kind, message: f.message };
   }
-  const task = ti.get(recipeKey(oa.plant.id, ob.plant.id, group.child));
-  if (!task) return fail('计划组无效', `组内 ${oa.plant.id} × ${ob.plant.id} → ${group.child} 无可用任务`, group.a, fa);
-  const keepA = legacyCell ? legacyCell(group.a, oa.plant) : false;
-  const keepB = legacyCell ? legacyCell(group.b, ob.plant) : false;
-  if (!keepA && !plantCellAllowsWithOverflow(ctx.g, fa, p, code, pa.x, pa.y, oa.plant.id, ctx.allowDefaultPartition)) {
-    return fail('区域用途冲突', '亲本位置不符合模板或区域品类', group.a, fa);
+  const cells = resolved.cells;
+  const strictRows = groupRequiresStrictRows(ctx.g, cells);
+  const skipBlank = skipSpaceBlankFor(ctx.allowDefaultPartition, cells.space);
+  const checked = checkGroupHard(ctx.g, group, {
+    layout: ctx.g.layout,
+    allowDefaultPartition: ctx.allowDefaultPartition,
+    legacyA: keepA,
+    legacyB: keepB,
+    requireHorizontal: strictRows && !keptGroup,
+    skipSpaceBlank: skipBlank,
+    forbidLockedField: !keptGroup,
+    checkIsolation: true,
+  });
+  if (!checked.ok) {
+    const f = checked.failure;
+    return { ok: false, field: f.fieldId, pos: f.pos, kind: f.kind, message: f.message };
   }
-  if (!keepB && !plantCellAllowsWithOverflow(ctx.g, fa, p, code, pb.x, pb.y, ob.plant.id, ctx.allowDefaultPartition)) {
-    return fail('区域用途冲突', '亲本位置不符合模板或区域品类', group.b, fa);
+  const oa2 = ctx.occ.get(group.a);
+  const ob2 = ctx.occ.get(group.b);
+  if (!oa2 || !ob2) {
+    const bad = !oa2 ? group.a : group.b;
+    const l = locate(ctx, bad);
+    return { ok: false, field: l.field, pos: l.pos, kind: '计划组无效', message: '亲本坐标缺少花株' };
   }
-  const horizontalPair = pa.y === pb.y && Math.abs(pa.x - pb.x) === 1;
-  const legacyPair = keepA && keepB;
-  const strictRows = requiresStrictRows(ctx.g, fa, p);
-  if (strictRows && !legacyPair && !horizontalPair) {
-    return fail('计划组无效', '规划亲本必须同行左右相邻', group.a, fa);
-  }
-  if (!neighbors(ctx.g, group.a, group.b)) return fail('计划组无效', '亲本不相邻', group.a, fa);
-  if (ctx.occ.has(group.space)) return fail('计划组无效', '生花位已被占用', group.space, fa);
-  const tile = ctx.g.tiles[group.space];
-  if (tile === 'road' || tile === 'block' || tile === 'off') {
-    return fail('计划组无效', '生花位是道路或障碍物', group.space, fa);
-  }
-  if (ctx.locks.has(group.space)) return fail('计划组无效', '生花位被锁定', group.space, fa);
-  const skipBlank = ctx.allowDefaultPartition && !hasExplicitSpeciesScope(fa, p) && !hasHardPolicy(p);
-  if (!spaceCellAllows(ctx.g, fa, p, code, sp.x, sp.y, skipBlank)) {
-    return fail('模板冲突', '生花位位于隔离列/末列或不可用区域', group.space, fa);
-  }
-  const nA = neighbors(ctx.g, group.space, group.a);
-  const nB = neighbors(ctx.g, group.space, group.b);
-  if (!(ctx.g.rules.spawn === 'either' ? nA || nB : nA && nB)) {
-    return fail('计划组无效', '生花位不满足 spawn 规则', group.space, fa);
-  }
-  if (ctx.g.rules.isolate && !parentIsolated(ctx, group.a, group.b)) {
-    return fail('隔离冲突', '隔离规则下亲本邻近其他花株', group.a, fa);
-  }
-  if (!p.mix) {
-    for (const [k, occ] of ctx.occ) {
-      if (occ.field.id !== fa.id) continue;
-      if (k === group.a || k === group.b) continue;
-      if (legacyCell && legacyCell(k, occ.plant)) continue;
-      if (speciesOf(occ.plant.id) !== task.species) {
-        return fail('区域用途冲突', `花田 ${fa.name} 未允许混种`, k, fa);
-      }
-    }
+  const task = ti.get(recipeKey(oa2.plant.id, ob2.plant.id, group.child));
+  if (!task) {
+    return {
+      ok: false,
+      field: cells.a.field.id,
+      pos: group.a,
+      kind: '计划组无效',
+      message: `组内 ${oa2.plant.id} × ${ob2.plant.id} → ${group.child} 无可用任务`,
+    };
   }
   return { ok: true, task };
 }
@@ -542,13 +679,9 @@ function validatePlanGroupsHard(
   const legacyMode = Boolean(originGarden && sourcePlan && sourcePlan.phase !== 'initial');
   const legacyCell = legacyMode && originGarden
     ? (key: string, plant: Plant): boolean => {
+        if (!isKeptParent(originGarden, ctx.g.layout, sourcePlan?.phase, touched, key)) return false;
         const old = originGarden.layout[key];
-        return (
-          old !== undefined &&
-          old.id === plant.id &&
-          old.stage === plant.stage &&
-          !touched.has(key)
-        );
+        return old !== undefined && old.id === plant.id && old.stage === plant.stage;
       }
     : undefined;
   const items = rawGroups
@@ -565,12 +698,16 @@ function validatePlanGroupsHard(
     .sort((a, b) => (a.priority === b.priority ? a.index - b.index : b.priority - a.priority));
   const keptSet = new Set<number>();
   const used = new Set<string>();
+  const fieldSpecies = new Map<string, Set<string>>();
   const fieldRecipes = new Map<string, Set<string>>();
   const limit = limitOf(ctx.g);
   let accepted = 0;
   for (const item of items) {
     const gp = item.group;
-    const chk = checkPlanGroupHard(ctx, ti, gp, legacyCell);
+    const keptGroup = Boolean(
+      legacyMode && originGarden && isKeptGroup(originGarden, ctx.g.layout, sourcePlan?.phase, touched, gp),
+    );
+    const chk = checkPlanGroupHard(ctx, ti, gp, legacyCell, keptGroup);
     if (!chk.ok) {
       sink.add(chk.field, chk.pos, chk.kind, chk.message);
       continue;
@@ -581,25 +718,32 @@ function validatePlanGroupsHard(
       sink.add(l.field, l.pos, '重复占用', `计划组重复占用坐标/资源 ${conflict}（亲本与生花位须独占）`);
       continue;
     }
-    const field = ctx.fieldAt.get(gp.a);
-    if (!field) continue;
-    const p = policyOf(ctx, field);
-    const max = p.maxTasks === null ? null : Math.max(0, Math.floor(p.maxTasks));
-    const recipes = fieldRecipes.get(field.id);
-    const known = recipes ? recipes.has(chk.task.recipeId) : false;
-    if (max !== null && !known && (recipes ? recipes.size : 0) >= max) {
-      sink.add(field.id, gp.a, '容量', `花田 ${field.name} 超过不同配方任务数上限 ${max}`);
+    const resolved = resolveGroupContexts(ctx.g, gp);
+    if (!resolved.ok) continue;
+    const cells = resolved.cells;
+    const policyFail = checkGroupFieldPolicies(
+      ctx.g,
+      ctx.g.layout,
+      cells,
+      gp,
+      chk.task.species,
+      chk.task.recipeId,
+      fieldSpecies,
+      fieldRecipes,
+      { keptGroup, legacyCell },
+    );
+    if (policyFail) {
+      sink.add(policyFail.fieldId, policyFail.pos, policyFail.kind, policyFail.message);
       continue;
     }
     if (accepted >= limit) {
-      sink.add(field.id, gp.a, '容量', `超过规则并发上限 ${limit}`);
+      sink.add(cells.a.field.id, gp.a, '容量', `超过规则并发上限 ${limit}`);
       continue;
     }
     used.add(gp.a);
     used.add(gp.b);
     used.add(gp.space);
-    if (recipes) recipes.add(chk.task.recipeId);
-    else fieldRecipes.set(field.id, new Set([chk.task.recipeId]));
+    recordGroupFieldPolicies(cells, chk.task.species, chk.task.recipeId, fieldSpecies, fieldRecipes);
     keptSet.add(item.index);
     accepted++;
   }
@@ -751,6 +895,11 @@ function analyzeCells(
     const code = codeOf(ctx, f);
     const breed = isBreedField(p);
     const spMap = new Map<string, string>();
+    const partCheck =
+      breed && !p.mix && allowsPartitionedMix(f, p)
+        ? validateFieldPartitionedMix(f, ctx.g.layout, [...groups, ...pending])
+        : null;
+    const partIsoCols = partCheck && partCheck.ok ? partCheck.isolationCols : null;
     for (let y = f.y; y < f.y + f.h; y++) {
       for (let x = f.x; x < f.x + f.w; x++) {
         const key = keyOf(x, y);
@@ -796,7 +945,7 @@ function analyzeCells(
         } else {
           const lx = x - f.x;
           const ly = y - f.y;
-          if ((p.gap > 0 && lx === f.w - 1) || (!ctx.allowDefaultPartition && isTypicalCode(code) && typicalBlankColumn(code, lx))) {
+          if ((p.gap > 0 && lx === f.w - 1) || (partIsoCols && partIsoCols.has(lx)) || (!ctx.allowDefaultPartition && isTypicalCode(code) && typicalBlankColumn(code, lx))) {
             cat = '隔离位';
           } else if (!parentGeometry(f, p, code, x, y, effectiveFormation(ctx.g, f, p), ctx.allowDefaultPartition)) {
             cat = '预留行';
@@ -812,17 +961,23 @@ function analyzeCells(
     if (breed && spMap.size > 0) {
       const list = new Set(spMap.values());
       if (!p.mix && list.size > 1) {
-        const first = spMap.values().next().value ?? '';
-        let badKey = '';
-        let badSp = '';
-        for (const [k, sp] of spMap) {
-          if (sp !== first) {
-            badKey = k;
-            badSp = sp;
-            break;
+        if (partCheck) {
+          if (!partCheck.ok) {
+            sink.add(f.id, partCheck.badCoord, '区域用途冲突', partCheck.message);
           }
+        } else {
+          const first = spMap.values().next().value ?? '';
+          let badKey = '';
+          let badSp = '';
+          for (const [k, sp] of spMap) {
+            if (sp !== first) {
+              badKey = k;
+              badSp = sp;
+              break;
+            }
+          }
+          sink.add(f.id, badKey, '区域用途冲突', `${f.name} 未允许混种，却混有 ${first} 与 ${badSp}`);
         }
-        sink.add(f.id, badKey, '区域用途冲突', `${f.name} 未允许混种，却混有 ${first} 与 ${badSp}`);
       }
       speciesAt.set(f.id, spMap);
     }
@@ -893,9 +1048,9 @@ export function inspectGarden(g: Garden, plan?: Plan): Report {
   const baseTasks = buildTasks(gEff, []);
   const groups = plan
     ? validatePlanGroupsHard(ctx, baseTasks, plan.groups, sink, gBase, plan)
-    : actualCurrent ?? findPhysicalGroups(gEff, 'current');
+    : actualCurrent ?? findPhysicalGroups(gEff, 'current', undefined, baseTasks);
   const tasks = buildTasks(gEff, groups);
-  const pending = findPhysicalGroups(gEff, 'pending', groups);
+  const pending = findPhysicalGroups(gEff, 'pending', groups, baseTasks);
   diagnoseGeometry(ctx, sink);
 
   const cells = analyzeCells(ctx, groups, pending, sink);

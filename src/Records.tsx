@@ -1,23 +1,41 @@
 import { useMemo, useState } from 'react';
-import { ClipboardPaste, Gift, Minus, Plus, Search, Sparkles, X } from 'lucide-react';
+import { ClipboardPaste, Gift, Minus, Plus, ScanSearch, Search, Sparkles, X } from 'lucide-react';
 import { flowers, isTerminalFlower, quality, stages, today } from './data';
 import { parseText, record } from './store';
 import type { Item, Stage } from './model';
 import { Bloom, type Props } from './ui';
 import { SharePanel } from './SharePanel';
+import { FlowerScanPanel } from './FlowerScanPanel';
 import { Planner } from './Planner';
+import { loadStockView, saveStockView, type StockViewPrefs } from './stockView';
 import './records.css';
 
 const SPECIES_LIST: string[] = Array.from(new Set(flowers.map((f) => f.species)));
 const STAGES: Stage[] = ['seed', 'seedling', 'bud', 'plant'];
 
+function stockStorage(): Storage | null {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
 export function Stock({ s, update, notify }: Props) {
   const g = s.garden;
   const [species, setSpecies] = useState<string>('全部');
   const [query, setQuery] = useState('');
-  const [onlyOwned, setOnlyOwned] = useState(false);
-  const [showSeeds, setShowSeeds] = useState(false);
-  const [panel, setPanel] = useState<'none' | 'paste' | 'share' | 'sell'>('none');
+  const [view, setView] = useState<StockViewPrefs>(() => loadStockView(stockStorage()));
+  const onlyOwned = view.onlyOwned;
+  const showSeeds = view.showSeeds;
+  const updateView = (patch: Partial<StockViewPrefs>) => {
+    setView((prev) => {
+      const next = { ...prev, ...patch };
+      saveStockView(stockStorage(), next);
+      return next;
+    });
+  };
+  const [panel, setPanel] = useState<'none' | 'paste' | 'share' | 'sell' | 'scan'>('none');
 
   const [pasteText, setPasteText] = useState('');
   const [sellFlower, setSellFlower] = useState(flowers[0]?.id ?? '');
@@ -143,6 +161,14 @@ export function Stock({ s, update, notify }: Props) {
         <div className="pfbg-actions">
           <button
             type="button"
+            className={panel === 'scan' ? 'is-active' : undefined}
+            onClick={() => setPanel(panel === 'scan' ? 'none' : 'scan')}
+          >
+            <ScanSearch size={14} />
+            识图读取
+          </button>
+          <button
+            type="button"
             className={panel === 'paste' ? 'is-active' : undefined}
             onClick={() => setPanel(panel === 'paste' ? 'none' : 'paste')}
           >
@@ -167,6 +193,15 @@ export function Stock({ s, update, notify }: Props) {
           </button>
         </div>
       </header>
+
+      {panel === 'scan' && (
+        <FlowerScanPanel
+          s={s}
+          update={update}
+          notify={notify}
+          onClose={() => setPanel('none')}
+        />
+      )}
 
       {panel === 'paste' && (
         <section className="pfbg-panel">
@@ -270,11 +305,19 @@ export function Stock({ s, update, notify }: Props) {
 
         <div className="pfbg-filter-right">
           <label className="pfbg-toggle">
-            <input type="checkbox" checked={onlyOwned} onChange={(e) => setOnlyOwned(e.target.checked)} />
+            <input
+              type="checkbox"
+              checked={onlyOwned}
+              onChange={(e) => updateView({ onlyOwned: e.target.checked })}
+            />
             仅看持有
           </label>
           <label className="pfbg-toggle">
-            <input type="checkbox" checked={showSeeds} onChange={(e) => setShowSeeds(e.target.checked)} />
+            <input
+              type="checkbox"
+              checked={showSeeds}
+              onChange={(e) => updateView({ showSeeds: e.target.checked })}
+            />
             种子/花苗
           </label>
           <label className="pfbg-search">

@@ -788,10 +788,10 @@ describe('繁育核心：真实配方、空间与依赖', () => {
       expect((oy - rareField.y) % 2).toBe(0);
       expect(ox).toBeGreaterThanOrEqual(rareField.x);
     }
-    // 1 橙冰凌花 + 30 白冰凌花（白冰凌花无自交配方）：仅种植实际参与配对的亲本，绝不空铺 0 判定孤立白花。
+    // 1 橙冰凌花 + 30 白冰凌花（白冰凌花无自交配方）：繁育组严格保持 1 组且不占生花位，多余普通白冰凌花可利用安全空位且库存严格守恒。
     const placedCount = Object.keys(rp.layout).length;
-    expect(placedCount).toBeGreaterThanOrEqual(2);
-    expect(placedCount).toBeLessThanOrEqual(3);
+    expect(placedCount).toBeGreaterThan(3);
+    expect(rp.groups.length).toBe(1);
     const unpairedQty = (rp.excluded ?? [])
       .filter((e) => e.id === '白冰凌花' && e.reason === 'unpaired')
       .reduce((sum, e) => sum + e.qty, 0);

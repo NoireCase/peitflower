@@ -12,7 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { flowers, isTerminalFlower, quality, stages, today } from './data';
-import { changed, parseText, record } from './store';
+import { changed, isDailyGainEntry, parseText, record } from './store';
 import type { Garden, Item, Phase, Save, Stage } from './model';
 import { Bloom } from './ui';
 import './harvest-bar.css';
@@ -24,19 +24,6 @@ const PICK_STAGES: ReadonlyArray<{ key: Stage; label: string }> = [
 ];
 
 const SPECIES_LIST: string[] = Array.from(new Set(flowers.map((f) => f.species)));
-
-function isDailyGainEntry(entry: Save['log'][number]): boolean {
-  if (!Number.isFinite(entry.delta) || entry.delta <= 0) return false;
-  const id = entry.id.trim();
-  const text = entry.text.trim();
-  if (id.startsWith('harvest-') || id.startsWith('确认-')) return false;
-  if (/^(pf1|pf2|pf|import|share|calibrate)[-_]/i.test(id)) return false;
-  if (/导入|分区计划|恢复|初始化|快照|方案|搬运|分享码|基线|校准|盘点|PF[12]|库存基线|初始库存/.test(text)) {
-    return false;
-  }
-  if (id.startsWith('daily:')) return true;
-  return /新增|新购|花苞|收获|获得|入库/.test(text);
-}
 
 /**
  * 将在田花苞批量转为成熟花株（纯函数，不修改入参）。

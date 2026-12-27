@@ -1,5 +1,6 @@
 import { flowers, isTerminalFlower, quality, speciesCategory } from './data';
 import {
+  allocateRecipeStocks,
   buildPrereqTargets,
   compareFormationScore,
   evaluateSubGridLayout,
@@ -25,6 +26,7 @@ import type {
   Stage,
   Stock,
 } from './model';
+import { buildTasks, recipeKey } from './tasks';
 import { effectiveFormation } from './zones';
 
 export type ZoneBed = {
@@ -121,6 +123,10 @@ type SpeciesMeta = {
   total: number;
   /** 可参与有效配方的株数估计（不含无法配对的落单花）。 */
   activeDemand: number;
+  /** balanced 模式下 goal > 0 配方所需的株数估计。 */
+  goalDemand: number;
+  /** 当前是否存在未满足 goal > 0 的可配对配方需求。 */
+  hasGoalNeed: boolean;
   recipes: Recipe[];
   hasUnlockedTerminal: boolean;
   hasUnlockedAny: boolean;
@@ -140,10 +146,11 @@ function estimateSpeciesDemand(
   stock: SpeciesStock,
   recipes: readonly Recipe[],
   album: ReadonlySet<string>,
+  recipeGoals?: ReadonlyMap<string, number>,
 ): SpeciesMeta {
   const category = speciesCategory(species);
   const prereqs = buildPrereqTargets(recipes, album);
-  const ranked = rankSpeciesRecipes(recipes, album, prereqs);
+  const ranked = rankSpeciesRecipes(recipes, album, prereqs, recipeGoals);
 
   let maxTerminalQuality = 0;
   let hasUnlockedTerminal = false;
@@ -172,41 +179,18 @@ function estimateSpeciesDemand(
     }
   }
 
-  // 估算可参与活跃配方的株数（按优先顺序消耗副本）。
-  const sim = cloneSpeciesStock(stock);
+  // 使用与实际排阵一致的两阶段配额估算可参与活跃配方的株数（准确计入共享亲本）。
+  const allocated = allocateRecipeStocks(ranked, stock, album, prereqs, recipeGoals);
   let activeDemand = 0;
   let coreDemand = 0;
-  for (const r of ranked) {
+  let goalDemand = 0;
+  for (const item of allocated) {
+    const r = item.recipe;
     const isCore = isTerminalFlower(r.child) || prereqs.has(r.child) || !album.has(r.child);
-    if (r.a === r.b) {
-      const amt = sim.get(r.a);
-      if (!amt) continue;
-      const n = amt.plant + amt.bud;
-      if (n < 2) continue;
-      activeDemand += n;
-      if (isCore) coreDemand += Math.min(n, 6);
-      amt.plant = 0;
-      amt.bud = 0;
-    } else {
-      const amtA = sim.get(r.a);
-      const amtB = sim.get(r.b);
-      if (!amtA || !amtB) continue;
-      const na = amtA.plant + amtA.bud;
-      const nb = amtB.plant + amtB.bud;
-      if (na < 1 || nb < 1) continue;
-      const pairs = Math.min(na, nb);
-      const take = pairs * 2 + (na !== nb ? 1 : 0);
-      activeDemand += take;
-      if (isCore) coreDemand += Math.min(take, 6);
-      const deduct = (amt: SpeciesAmounts, count: number) => {
-        const tp = Math.min(amt.plant, count);
-        amt.plant -= tp;
-        const tb = Math.min(amt.bud, count - tp);
-        amt.bud -= tb;
-      };
-      deduct(amtA, pairs);
-      deduct(amtB, pairs);
-    }
+    const goal = recipeGoals?.get(recipeKey(r.a, r.b, r.child)) ?? 0;
+    activeDemand += item.weight;
+    if (isCore) coreDemand += Math.min(item.weight, 6);
+    if (goal > 0) goalDemand += Math.min(item.weight, goal * 2);
   }
   const total = totalStockAmount(stock);
   return {
@@ -215,6 +199,8 @@ function estimateSpeciesDemand(
     stock,
     total,
     activeDemand,
+    goalDemand,
+    hasGoalNeed: goalDemand > 0,
     recipes: ranked,
     hasUnlockedTerminal,
     hasUnlockedAny,
@@ -364,6 +350,718 @@ function alignRowStart(sy: number, formation: Formation): number {
   return sy;
 }
 
+function specMatchesPreferred(spec: FieldSpec, species: string): boolean {
+  if (spec.policy.preferred.length === 0) return false;
+  return spec.policy.preferred.some((item) => item === species || speciesOf(item) === species);
+}
+
+/** 估算某块花田在指定阵型下实际可种植的槽位容量。 */
+function estimateFieldCapacity(spec: FieldSpec, fm: Formation): number {
+  if (fm === 'dense') {
+    return Math.max(1, Math.floor(spec.freeCells * (spec.field.h <= 2 ? 0.76 : 0.74)));
+  }
+  return Math.max(1, countSubGridSlots(spec, 0, 0, spec.field.w, spec.field.h, fm));
+}
+
+/**
+ * 需求匹配的 Best-Fit 单田选择：
+ * 1. 优先显式/典型 preferred 匹配；
+ * 2. 若有足够装下 need 的兼容田，选容量最小的那块（避免小需求霸占大田）；
+ * 3. 若单田都装不下，选容量最大的那块（减少碎片并最大化触发密度）。
+ */
+function pickBestSingleField(
+  compatSingles: FieldSpec[],
+  need: number,
+  specFormationFn: (spec: FieldSpec) => Formation,
+  species: string,
+): FieldSpec {
+  const scored = compatSingles.map((spec) => ({
+    spec,
+    pref: specMatchesPreferred(spec, species) ? 1 : 0,
+    cap: estimateFieldCapacity(spec, specFormationFn(spec)),
+  }));
+  const prefMatched = scored.filter((item) => item.pref === 1);
+  const pool = prefMatched.length > 0 ? prefMatched : scored;
+  const fits = pool.filter((item) => item.cap >= need);
+  if (fits.length > 0) {
+    fits.sort((a, b) => a.cap - b.cap || a.spec.field.y - b.spec.field.y || a.spec.field.x - b.spec.field.x);
+    return fits[0]!.spec;
+  }
+  pool.sort((a, b) => b.cap - a.cap || a.spec.field.y - b.spec.field.y || a.spec.field.x - b.spec.field.x);
+  return pool[0]!.spec;
+}
+
+/** 计算给定剩余库存仍可配对的活跃株数与未满足 goal 的株数。 */
+function remainingDemandOf(
+  sp: SpeciesMeta,
+  rem: SpeciesStock,
+  album: ReadonlySet<string>,
+  recipeGoals?: ReadonlyMap<string, number>,
+): { pairable: number; goalNeed: number } {
+  const prereqs = buildPrereqTargets(sp.recipes, album);
+  const allocated = allocateRecipeStocks(sp.recipes, rem, album, prereqs, recipeGoals);
+  let pairable = 0;
+  let goalNeed = 0;
+  for (const item of allocated) {
+    pairable += item.weight;
+    const goal = recipeGoals?.get(recipeKey(item.recipe.a, item.recipe.b, item.recipe.child)) ?? 0;
+    if (goal > 0) goalNeed += Math.min(item.weight, goal * 2);
+  }
+  return { pairable, goalNeed };
+}
+
+/** 根据最终全园布局重新计算留库清单（terminal / capacity / unpaired 互斥且严格守恒）。 */
+export function computePlanExcluded(
+  g: Garden,
+  finalLayout: Layout,
+  usableRecipes: readonly Recipe[],
+): ExcludedFlower[] {
+  const totalMap = new Map<string, SpeciesAmounts>();
+  const ensure = (id: string): SpeciesAmounts => {
+    let rec = totalMap.get(id);
+    if (!rec) {
+      rec = { plant: 0, bud: 0 };
+      totalMap.set(id, rec);
+    }
+    return rec;
+  };
+  for (const [id, row] of Object.entries(g.stock)) {
+    if (!row) continue;
+    const p = safeCount(row.plant);
+    const b = safeCount(row.bud);
+    if (p === 0 && b === 0) continue;
+    const rec = ensure(id);
+    rec.plant += p;
+    rec.bud += b;
+  }
+  for (const pl of Object.values(g.layout)) {
+    if (pl.stage !== 'plant' && pl.stage !== 'bud') continue;
+    ensure(pl.id)[pl.stage] += 1;
+  }
+  for (const pl of Object.values(finalLayout)) {
+    if (pl.stage !== 'plant' && pl.stage !== 'bud') continue;
+    const rec = totalMap.get(pl.id);
+    if (!rec) continue;
+    rec[pl.stage] = Math.max(0, rec[pl.stage] - 1);
+  }
+
+  const remTotal = (id: string): number => {
+    const rec = totalMap.get(id);
+    return rec ? rec.plant + rec.bud : 0;
+  };
+  const recipesById = new Map<string, Recipe[]>();
+  for (const r of usableRecipes) {
+    const listA = recipesById.get(r.a) ?? [];
+    listA.push(r);
+    recipesById.set(r.a, listA);
+    if (r.b !== r.a) {
+      const listB = recipesById.get(r.b) ?? [];
+      listB.push(r);
+      recipesById.set(r.b, listB);
+    }
+  }
+  const stillHasPair = (id: string): boolean => {
+    for (const r of recipesById.get(id) ?? []) {
+      if (r.a === r.b) {
+        if (remTotal(r.a) >= 2) return true;
+      } else if (remTotal(r.a) >= 1 && remTotal(r.b) >= 1) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const out: ExcludedFlower[] = [];
+  for (const [id, amt] of totalMap) {
+    const reason: ExcludedFlower['reason'] = isTerminalFlower(id)
+      ? 'terminal'
+      : stillHasPair(id)
+        ? 'capacity'
+        : 'unpaired';
+    for (const stage of ['plant', 'bud'] as const) {
+      const qty = amt[stage];
+      if (qty > 0) out.push({ id, stage, qty, reason });
+    }
+  }
+
+  const reasonRank: Record<ExcludedFlower['reason'], number> = {
+    terminal: 0,
+    capacity: 1,
+    unpaired: 2,
+  };
+  out.sort(
+    (a, b) =>
+      reasonRank[a.reason] - reasonRank[b.reason] ||
+      speciesOf(a.id).localeCompare(speciesOf(b.id), 'zh-Hans-CN') ||
+      b.qty - a.qty ||
+      a.id.localeCompare(b.id, 'zh-Hans-CN') ||
+      a.stage.localeCompare(b.stage),
+  );
+  return out;
+}
+
+/** 统一全园评分（合并所有花田块，用真实坐标评估）。 */
+function evaluateGlobalLayoutScore(
+  specs: FieldSpec[],
+  layout: Layout,
+  allUsableRecipes: readonly Recipe[],
+  album: ReadonlySet<string>,
+): FormationScore {
+  const totalScore = zeroFormationScore();
+  const globalUnlockedTerm = new Set<string>();
+  const globalUnlockedTermGold = new Set<string>();
+  const globalUnlockedAll = new Set<string>();
+  const globalTermAll = new Set<string>();
+  const globalTermGold = new Set<string>();
+  const globalPrereq = new Set<string>();
+  const globalFutUnlockedTerm = new Set<string>();
+  const globalFutUnlockedAll = new Set<string>();
+  const globalFutTermAll = new Set<string>();
+  const pairMap = new Map<string, string[]>();
+  for (const r of allUsableRecipes) {
+    for (const [a, b] of [[r.a, r.b], [r.b, r.a]] as const) {
+      const k = `${a}\u0000${b}`;
+      const list = pairMap.get(k) ?? [];
+      if (!list.includes(r.child)) list.push(r.child);
+      pairMap.set(k, list);
+    }
+  }
+  const prereqsAll = buildPrereqTargets(allUsableRecipes, album);
+  const dirs: ReadonlyArray<readonly [number, number]> = [
+    [-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1],
+  ];
+
+  for (const spec of specs) {
+    const { x, y, w, h } = spec.field;
+    const cells = new Array<Plant | null>(w * h).fill(null);
+    for (let r = 0; r < h; r += 1) {
+      for (let c = 0; c < w; c += 1) {
+        const pl = layout[coordKey(x + c, y + r)];
+        if (pl) cells[r * w + c] = pl;
+      }
+    }
+    const sg: SubGrid = { x, y, w, h, blocked: spec.blocked, openGrass: spec.openGrass };
+    const sc = evaluateSubGridLayout(sg, cells, allUsableRecipes, album, undefined, prereqsAll);
+    totalScore.triggerPairs += sc.triggerPairs;
+    totalScore.activeParents += sc.activeParents;
+    totalScore.byproductPairs += sc.byproductPairs;
+    totalScore.blockedCount += sc.blockedCount;
+    totalScore.spawnSpaces += sc.spawnSpaces;
+    totalScore.placed += sc.placed;
+    totalScore.futureActiveParents += sc.futureActiveParents;
+    totalScore.expectedYield += sc.expectedYield;
+
+    const isEmptySpawn = (c: number, r: number): boolean => {
+      if (c < 0 || c >= w || r < 0 || r >= h) return spec.openGrass;
+      return !spec.blocked[r * w + c] && cells[r * w + c] === null;
+    };
+    for (let r = 0; r < h; r += 1) {
+      for (let c = 0; c < w; c += 1) {
+        const pl = cells[r * w + c];
+        if (!pl || (pl.stage !== 'plant' && pl.stage !== 'bud')) continue;
+        let hasEmpty = false;
+        for (const [dc, dr] of dirs) {
+          if (isEmptySpawn(c + dc, r + dr)) {
+            hasEmpty = true;
+            break;
+          }
+        }
+        if (!hasEmpty) continue;
+        for (const [dc, dr] of dirs) {
+          const nc = c + dc;
+          const nr = r + dr;
+          if (nc < 0 || nc >= w || nr < 0 || nr >= h) continue;
+          const other = cells[nr * w + nc];
+          if (!other) continue;
+          const children = pairMap.get(`${pl.id}\u0000${other.id}`);
+          if (!children) continue;
+          for (const ch of children) {
+            const term = isTerminalFlower(ch);
+            const q = quality(ch);
+            if (pl.stage === 'plant' && other.stage === 'plant') {
+              if (term) {
+                globalTermAll.add(ch);
+                if (q === 'gold') globalTermGold.add(ch);
+              }
+              if (!album.has(ch)) {
+                globalUnlockedAll.add(ch);
+                if (term) {
+                  globalUnlockedTerm.add(ch);
+                  if (q === 'gold') globalUnlockedTermGold.add(ch);
+                }
+              }
+              if (prereqsAll.has(ch)) globalPrereq.add(ch);
+            }
+            if (term) globalFutTermAll.add(ch);
+            if (!album.has(ch)) {
+              globalFutUnlockedAll.add(ch);
+              if (term) globalFutUnlockedTerm.add(ch);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  totalScore.unlockedTerminal = globalUnlockedTerm.size;
+  totalScore.unlockedTerminalGold = globalUnlockedTermGold.size;
+  totalScore.unlockedAll = globalUnlockedAll.size;
+  totalScore.terminalAll = globalTermAll.size;
+  totalScore.terminalGold = globalTermGold.size;
+  totalScore.prereqCovered = globalPrereq.size;
+  totalScore.futureUnlockedTerminal = globalFutUnlockedTerm.size;
+  totalScore.futureUnlockedAll = globalFutUnlockedAll.size;
+  totalScore.futureTerminalAll = globalFutTermAll.size;
+  return totalScore;
+}
+
+/** 需求匹配与局部交换优化版初始分配（与旧 runAllocation 并列候选，确保零退化）。 */
+function runAllocationMatched(
+  specs: FieldSpec[],
+  speciesList: SpeciesMeta[],
+  formationOverride: Formation | null,
+  album: ReadonlySet<string>,
+  terminalExcluded: ExcludedFlower[],
+  allUsableRecipes: readonly Recipe[],
+  useCompactMode: boolean,
+  recipeGoals?: ReadonlyMap<string, number>,
+): { layout: Layout; excluded: ExcludedFlower[]; isolatedCoords: string[]; score: FormationScore; chosenFormation: Formation } {
+  const prioritized = [...speciesList].sort(compareSpeciesPriority);
+  const specFormation = (spec: FieldSpec): Formation => {
+    if (spec.policy.template === 'rows') return 'rows';
+    if (spec.policy.template === 'channels') return 'channels';
+    if (spec.policy.template === 'checker') return 'checker';
+    if (spec.policy.template === 'dense' || spec.policy.template === 'rare') return 'dense';
+    return formationOverride ?? spec.formation;
+  };
+
+  // 若仅有 1 个花系且有 1 块田，直接交由基础路径。
+  const singleSpecs = specs.filter((s) => !s.policy.mix && s.plantSlots > 0);
+  const mixSpecs = specs.filter((s) => s.policy.mix && s.plantSlots > 0);
+  if (prioritized.length <= 1 || singleSpecs.length <= 1 || mixSpecs.length > 0) {
+    return runAllocation(
+      specs,
+      speciesList,
+      formationOverride,
+      album,
+      terminalExcluded,
+      allUsableRecipes,
+      useCompactMode,
+      recipeGoals,
+    );
+  }
+
+  // 每花系持有一组单种田列表，求解并缓存。
+  const assignedFields = new Map<string, FieldSpec[]>();
+  for (const sp of prioritized) assignedFields.set(sp.species, []);
+  const freeSingles = [...singleSpecs];
+
+  type SpeciesEval = {
+    layout: Layout;
+    rem: SpeciesStock;
+    score: FormationScore;
+    unlockedSet: Set<string>;
+    unlockedTermSet: Set<string>;
+    unlockedGoldSet: Set<string>;
+    prereqSet: Set<string>;
+    futUnlockedSet: Set<string>;
+    futUnlockedTermSet: Set<string>;
+    pairableLeft: number;
+    goalNeedLeft: number;
+  };
+
+  const solveSpeciesOnFields = (sp: SpeciesMeta, fields: FieldSpec[]): SpeciesEval => {
+    const spRem = cloneSpeciesStock(sp.stock);
+    const outLayout: Layout = {};
+    const total = zeroFormationScore();
+    const unlockedSet = new Set<string>();
+    const unlockedTermSet = new Set<string>();
+    const unlockedGoldSet = new Set<string>();
+    const prereqSet = new Set<string>();
+    const futUnlockedSet = new Set<string>();
+    const futUnlockedTermSet = new Set<string>();
+    const prereqs = buildPrereqTargets(sp.recipes, album);
+    const pairMap = new Map<string, string[]>();
+    for (const r of sp.recipes) {
+      for (const [a, b] of [[r.a, r.b], [r.b, r.a]] as const) {
+        const k = `${a}\u0000${b}`;
+        const list = pairMap.get(k) ?? [];
+        if (!list.includes(r.child)) list.push(r.child);
+        pairMap.set(k, list);
+      }
+    }
+    const orderedFields = [...fields].sort(
+      (a, b) => estimateFieldCapacity(b, specFormation(b)) - estimateFieldCapacity(a, specFormation(a)) || a.field.y - b.field.y || a.field.x - b.field.x,
+    );
+    const dirs: ReadonlyArray<readonly [number, number]> = [
+      [-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1],
+    ];
+    for (const spec of orderedFields) {
+      if (totalStockAmount(spRem) <= 0) break;
+      const eligible = filterStockByField(spRem, spec);
+      if (totalStockAmount(eligible) <= 0) continue;
+      const fm = specFormation(spec);
+      const sg = makeSubGrid(spec, 0, 0, spec.field.w, spec.field.h);
+      const res = solveSpeciesFormation(sg, fm, eligible, sp.recipes, album, {
+        placeUnpaired: false,
+        recipeGoals,
+      });
+      if (Object.keys(res.layout).length === 0) continue;
+      for (const [k, pl] of Object.entries(res.layout)) outLayout[k] = pl;
+      deductPlacedFromStock(spRem, res.layout);
+
+      const { x, y, w, h } = spec.field;
+      const cells = new Array<Plant | null>(w * h).fill(null);
+      for (let r = 0; r < h; r += 1) {
+        for (let c = 0; c < w; c += 1) {
+          const pl = res.layout[coordKey(x + c, y + r)];
+          if (pl) cells[r * w + c] = pl;
+        }
+      }
+      const sc = evaluateSubGridLayout(sg, cells, sp.recipes, album, undefined, prereqs);
+      total.triggerPairs += sc.triggerPairs;
+      total.activeParents += sc.activeParents;
+      total.byproductPairs += sc.byproductPairs;
+      total.blockedCount += sc.blockedCount;
+      total.spawnSpaces += sc.spawnSpaces;
+      total.placed += sc.placed;
+      total.futureActiveParents += sc.futureActiveParents;
+      total.expectedYield += sc.expectedYield;
+
+      const isEmptySpawn = (c: number, r: number): boolean => {
+        if (c < 0 || c >= w || r < 0 || r >= h) return spec.openGrass;
+        return !spec.blocked[r * w + c] && cells[r * w + c] === null;
+      };
+      for (let r = 0; r < h; r += 1) {
+        for (let c = 0; c < w; c += 1) {
+          const pl = cells[r * w + c];
+          if (!pl || (pl.stage !== 'plant' && pl.stage !== 'bud')) continue;
+          let hasEmpty = false;
+          for (const [dc, dr] of dirs) {
+            if (isEmptySpawn(c + dc, r + dr)) { hasEmpty = true; break; }
+          }
+          if (!hasEmpty) continue;
+          for (const [dc, dr] of dirs) {
+            const nc = c + dc;
+            const nr = r + dr;
+            if (nc < 0 || nc >= w || nr < 0 || nr >= h) continue;
+            const other = cells[nr * w + nc];
+            if (!other) continue;
+            const children = pairMap.get(`${pl.id}\u0000${other.id}`);
+            if (!children) continue;
+            for (const ch of children) {
+              const term = isTerminalFlower(ch);
+              const q = quality(ch);
+              if (pl.stage === 'plant' && other.stage === 'plant') {
+                if (!album.has(ch)) {
+                  unlockedSet.add(ch);
+                  if (term) {
+                    unlockedTermSet.add(ch);
+                    if (q === 'gold') unlockedGoldSet.add(ch);
+                  }
+                }
+                if (prereqs.has(ch)) prereqSet.add(ch);
+              }
+              if (!album.has(ch)) {
+                futUnlockedSet.add(ch);
+                if (term) futUnlockedTermSet.add(ch);
+              }
+            }
+          }
+        }
+      }
+    }
+    const remDemand = remainingDemandOf(sp, spRem, album, recipeGoals);
+    return {
+      layout: outLayout,
+      rem: spRem,
+      score: total,
+      unlockedSet,
+      unlockedTermSet,
+      unlockedGoldSet,
+      prereqSet,
+      futUnlockedSet,
+      futUnlockedTermSet,
+      pairableLeft: remDemand.pairable,
+      goalNeedLeft: remDemand.goalNeed,
+    };
+  };
+
+  // Pass 1: 每个有有效配对需求的花系先用 Best-Fit 领取 1 块主田（硬约束受限花系优先）。
+  const activeSpecies = prioritized.filter((sp) => sp.activeDemand > 0);
+  const homeOrder = [...activeSpecies].sort((a, b) => {
+    const ca = freeSingles.filter((s) => fieldAllowedSpecies(s, a.species)).length;
+    const cb = freeSingles.filter((s) => fieldAllowedSpecies(s, b.species)).length;
+    const ra = ca > 0 && ca < freeSingles.length ? 0 : 1;
+    const rb = cb > 0 && cb < freeSingles.length ? 0 : 1;
+    if (ra !== rb) return ra - rb;
+    if (a.hasGoalNeed !== b.hasGoalNeed) return a.hasGoalNeed ? -1 : 1;
+    return compareSpeciesPriority(a, b);
+  });
+
+  const evalCache = new Map<string, SpeciesEval>();
+  for (const sp of homeOrder) {
+    const compat = freeSingles.filter((s) => fieldAllowedSpecies(s, sp.species));
+    if (compat.length === 0) continue;
+    const want = useCompactMode ? sp.coreDemand : sp.activeDemand;
+    const pick = pickBestSingleField(compat, want, specFormation, sp.species);
+    freeSingles.splice(freeSingles.indexOf(pick), 1);
+    assignedFields.get(sp.species)!.push(pick);
+    evalCache.set(sp.species, solveSpeciesOnFields(sp, assignedFields.get(sp.species)!));
+  }
+
+  // Pass 2a: 优先把剩余兼容空田分配给仍有 goal>0 缺口的高优花系。
+  // Pass 2b: 再分配给仍有剩余可配对亲本的花系（按需求与优先级匹配 Best-Fit 田块）。
+  for (const goalOnly of [true, false]) {
+    let guard = 0;
+    while (freeSingles.length > 0 && guard < singleSpecs.length * 2) {
+      guard += 1;
+      const candidates = activeSpecies
+        .map((sp) => {
+          const ev = evalCache.get(sp.species);
+          const pairable = ev ? ev.pairableLeft : sp.activeDemand;
+          const goalLeft = ev ? ev.goalNeedLeft : sp.goalDemand;
+          const compat = freeSingles.filter((s) => fieldAllowedSpecies(s, sp.species));
+          return { sp, pairable, goalLeft, compat };
+        })
+        .filter((item) => item.compat.length > 0 && item.pairable >= 2 && (!goalOnly || item.goalLeft >= 2));
+      if (candidates.length === 0) break;
+      candidates.sort((a, b) => {
+        if (goalOnly && b.goalLeft !== a.goalLeft) return b.goalLeft - a.goalLeft;
+        const pCmp = compareSpeciesPriority(a.sp, b.sp);
+        if (pCmp !== 0 && (a.sp.canTriggerUnlockedTerminal || b.sp.canTriggerUnlockedTerminal)) return pCmp;
+        return b.pairable - a.pairable || pCmp;
+      });
+      const winner = candidates[0]!;
+      const pick = pickBestSingleField(winner.compat, winner.pairable, specFormation, winner.sp.species);
+      freeSingles.splice(freeSingles.indexOf(pick), 1);
+      const list = assignedFields.get(winner.sp.species)!;
+      list.push(pick);
+      evalCache.set(winner.sp.species, solveSpeciesOnFields(winner.sp, list));
+    }
+  }
+
+  // Pass 3: 低复杂度局部交换与富余田改派（每步仅重算涉及的两个花系）。
+  const aggregateTuple = (overrides?: ReadonlyMap<string, SpeciesEval>): number[] => {
+    const unlockedGold = new Set<string>();
+    const unlockedTerm = new Set<string>();
+    const unlockedAll = new Set<string>();
+    const prereqAll = new Set<string>();
+    const futUnlockedTerm = new Set<string>();
+    const futUnlockedAll = new Set<string>();
+    let blocked = 0;
+    let activeParents = 0;
+    let expectedYield = 0;
+    let triggerPairs = 0;
+    let futActive = 0;
+    let placed = 0;
+    let pairableLeft = 0;
+    let spawnSpaces = 0;
+    let byproduct = 0;
+    for (const sp of activeSpecies) {
+      const ev = overrides?.get(sp.species) ?? evalCache.get(sp.species);
+      if (!ev) continue;
+      for (const x of ev.unlockedGoldSet) unlockedGold.add(x);
+      for (const x of ev.unlockedTermSet) unlockedTerm.add(x);
+      for (const x of ev.unlockedSet) unlockedAll.add(x);
+      for (const x of ev.prereqSet) prereqAll.add(x);
+      for (const x of ev.futUnlockedTermSet) futUnlockedTerm.add(x);
+      for (const x of ev.futUnlockedSet) futUnlockedAll.add(x);
+      blocked += ev.score.blockedCount;
+      activeParents += ev.score.activeParents;
+      expectedYield += ev.score.expectedYield;
+      triggerPairs += ev.score.triggerPairs;
+      futActive += ev.score.futureActiveParents;
+      placed += ev.score.placed;
+      pairableLeft += ev.pairableLeft;
+      spawnSpaces += ev.score.spawnSpaces;
+      byproduct += ev.score.byproductPairs;
+    }
+    return [
+      unlockedGold.size,
+      unlockedTerm.size,
+      unlockedAll.size,
+      prereqAll.size,
+      futUnlockedTerm.size,
+      futUnlockedAll.size,
+      -blocked,
+      Math.floor(activeParents / 2),
+      Math.round(expectedYield * 10),
+      triggerPairs,
+      futActive,
+      placed,
+      -pairableLeft,
+      -byproduct,
+      spawnSpaces,
+    ];
+  };
+  const compareTuples = (a: readonly number[], b: readonly number[]): number => {
+    for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+      const d = (a[i] ?? 0) - (b[i] ?? 0);
+      if (d !== 0) return d;
+    }
+    return 0;
+  };
+
+  let curTuple = aggregateTuple();
+  let evalBudget = 60;
+  const fieldShapeKey = (spec: FieldSpec): string => {
+    const fm = specFormation(spec);
+    const scope = spec.allowedSpecies ? [...spec.allowedSpecies].sort().join(',') : '*';
+    return `${spec.field.w}x${spec.field.h}|${spec.freeCells}|${fm}|${spec.openGrass ? 1 : 0}|${scope}`;
+  };
+  const uniqueFieldIndices = (list: FieldSpec[], allowedFor: string): Array<{ f: FieldSpec; fi: number; shape: string; cap: number }> => {
+    const seen = new Set<string>();
+    const out: Array<{ f: FieldSpec; fi: number; shape: string; cap: number }> = [];
+    for (let fi = 0; fi < list.length; fi += 1) {
+      const f = list[fi]!;
+      if (!fieldAllowedSpecies(f, allowedFor)) continue;
+      const shape = fieldShapeKey(f);
+      if (seen.has(shape)) continue;
+      seen.add(shape);
+      out.push({ f, fi, shape, cap: estimateFieldCapacity(f, specFormation(f)) });
+    }
+    return out;
+  };
+  for (let iter = 0; iter < 20 && evalBudget > 0; iter += 1) {
+    let bestMove:
+      | { kind: 'swap'; spA: SpeciesMeta; fiA: number; spB: SpeciesMeta; fiB: number; evA: SpeciesEval; evB: SpeciesEval; tuple: number[] }
+      | { kind: 'reassign'; spFrom: SpeciesMeta; fi: number; spTo: SpeciesMeta; evFrom: SpeciesEval; evTo: SpeciesEval; tuple: number[] }
+      | null = null;
+
+    // 3a. 跨花系字段交换（按形状签名去重，大田换给需求更旺/有容量余量的花系）。
+    for (let i = 0; i < activeSpecies.length && evalBudget > 0; i += 1) {
+      const spA = activeSpecies[i]!;
+      const listA = assignedFields.get(spA.species) ?? [];
+      const evA0 = evalCache.get(spA.species);
+      if (listA.length === 0 || !evA0) continue;
+      for (let j = i + 1; j < activeSpecies.length && evalBudget > 0; j += 1) {
+        const spB = activeSpecies[j]!;
+        const listB = assignedFields.get(spB.species) ?? [];
+        const evB0 = evalCache.get(spB.species);
+        if (listB.length === 0 || !evB0) continue;
+        // 至少一方存在未下地的可配对花或一方浪费较大。
+        const wastedA = listA.some((f) => evA0.score.placed < estimateFieldCapacity(f, specFormation(f)) * 0.65);
+        const wastedB = listB.some((f) => evB0.score.placed < estimateFieldCapacity(f, specFormation(f)) * 0.65);
+        if (evA0.pairableLeft < 2 && evB0.pairableLeft < 2 && !wastedA && !wastedB) continue;
+        const candsA = uniqueFieldIndices(listA, spB.species);
+        const candsB = uniqueFieldIndices(listB, spA.species);
+        for (const cA of candsA) {
+          if (evalBudget <= 0) break;
+          for (const cB of candsB) {
+            if (evalBudget <= 0) break;
+            if (cA.shape === cB.shape) continue;
+            if (cA.cap === cB.cap && !wastedA && !wastedB) continue;
+            evalBudget -= 1;
+            const nextListA = listA.slice();
+            nextListA[cA.fi] = cB.f;
+            const nextListB = listB.slice();
+            nextListB[cB.fi] = cA.f;
+            const evA = solveSpeciesOnFields(spA, nextListA);
+            const evB = solveSpeciesOnFields(spB, nextListB);
+            const overrides = new Map<string, SpeciesEval>([
+              [spA.species, evA],
+              [spB.species, evB],
+            ]);
+            const tuple = aggregateTuple(overrides);
+            if (compareTuples(tuple, bestMove ? bestMove.tuple : curTuple) > 0) {
+              bestMove = { kind: 'swap', spA, fiA: cA.fi, spB, fiB: cB.fi, evA, evB, tuple };
+            }
+          }
+        }
+      }
+    }
+
+    // 3b. 将多田花系利用率最低的一块田改派给仍有未安置可配对亲本的花系（按形状签名去重）。
+    const needy = activeSpecies
+      .filter((sp) => (evalCache.get(sp.species)?.pairableLeft ?? 0) >= 2)
+      .sort((a, b) => (evalCache.get(b.species)?.pairableLeft ?? 0) - (evalCache.get(a.species)?.pairableLeft ?? 0));
+    for (const spTo of needy) {
+      if (evalBudget <= 0) break;
+      for (const spFrom of activeSpecies) {
+        if (evalBudget <= 0 || spFrom.species === spTo.species) continue;
+        const listFrom = assignedFields.get(spFrom.species) ?? [];
+        if (listFrom.length < 2) continue;
+        const candidates = uniqueFieldIndices(listFrom, spTo.species).sort((a, b) => a.cap - b.cap);
+        if (candidates.length === 0) continue;
+        const cand = candidates[0]!;
+        evalBudget -= 1;
+        const nextFrom = listFrom.filter((_, idx) => idx !== cand.fi);
+        const nextTo = [...(assignedFields.get(spTo.species) ?? []), cand.f];
+        const evFrom = solveSpeciesOnFields(spFrom, nextFrom);
+        const evTo = solveSpeciesOnFields(spTo, nextTo);
+        const overrides = new Map<string, SpeciesEval>([
+          [spFrom.species, evFrom],
+          [spTo.species, evTo],
+        ]);
+        const tuple = aggregateTuple(overrides);
+        if (compareTuples(tuple, bestMove ? bestMove.tuple : curTuple) > 0) {
+          bestMove = { kind: 'reassign', spFrom, fi: cand.fi, spTo, evFrom, evTo, tuple };
+        }
+      }
+    }
+
+    if (!bestMove) break;
+    if (bestMove.kind === 'swap') {
+      const listA = assignedFields.get(bestMove.spA.species)!;
+      const listB = assignedFields.get(bestMove.spB.species)!;
+      const tmp = listA[bestMove.fiA]!;
+      listA[bestMove.fiA] = listB[bestMove.fiB]!;
+      listB[bestMove.fiB] = tmp;
+      evalCache.set(bestMove.spA.species, bestMove.evA);
+      evalCache.set(bestMove.spB.species, bestMove.evB);
+    } else {
+      const listFrom = assignedFields.get(bestMove.spFrom.species)!;
+      const moved = listFrom.splice(bestMove.fi, 1)[0]!;
+      assignedFields.get(bestMove.spTo.species)!.push(moved);
+      evalCache.set(bestMove.spFrom.species, bestMove.evFrom);
+      evalCache.set(bestMove.spTo.species, bestMove.evTo);
+    }
+    curTuple = bestMove.tuple;
+  }
+
+  // 合并最终布局。
+  const layout: Layout = {};
+  for (const sp of activeSpecies) {
+    const ev = evalCache.get(sp.species);
+    if (!ev) continue;
+    for (const [k, pl] of Object.entries(ev.layout)) layout[k] = pl;
+  }
+  const excluded: ExcludedFlower[] = [...terminalExcluded];
+  const remainingBySpecies = new Map<string, SpeciesStock>();
+  for (const sp of prioritized) {
+    const ev = evalCache.get(sp.species);
+    remainingBySpecies.set(sp.species, ev ? cloneSpeciesStock(ev.rem) : cloneSpeciesStock(sp.stock));
+  }
+  for (const sp of prioritized) {
+    const spRem = remainingBySpecies.get(sp.species)!;
+    const stillHasPair = (id: string): boolean =>
+      sp.recipes.some((r) => {
+        if (r.a !== id && r.b !== id) return false;
+        if (r.a === r.b) return (spRem.get(id)?.plant ?? 0) + (spRem.get(id)?.bud ?? 0) >= 2;
+        return (
+          (spRem.get(r.a)?.plant ?? 0) + (spRem.get(r.a)?.bud ?? 0) >= 1 &&
+          (spRem.get(r.b)?.plant ?? 0) + (spRem.get(r.b)?.bud ?? 0) >= 1
+        );
+      });
+    for (const [id, amt] of spRem) {
+      for (const stage of ['plant', 'bud'] as const) {
+        const qty = amt[stage];
+        if (qty <= 0) continue;
+        excluded.push({ id, stage, qty, reason: stillHasPair(id) ? 'capacity' : 'unpaired' });
+      }
+    }
+  }
+  const totalScore = evaluateGlobalLayoutScore(specs, layout, allUsableRecipes, album);
+  return {
+    layout,
+    excluded,
+    isolatedCoords: [],
+    score: totalScore,
+    chosenFormation: formationOverride ?? 'optimal',
+  };
+}
+
 /** 在指定的一批花田上，按「单花系独立成块、绝不混行」策略规划某一固定阵型。 */
 function runAllocation(
   specs: FieldSpec[],
@@ -373,6 +1071,7 @@ function runAllocation(
   terminalExcluded: ExcludedFlower[],
   allUsableRecipes: readonly Recipe[],
   useCompactMode: boolean,
+  recipeGoals?: ReadonlyMap<string, number>,
 ): { layout: Layout; excluded: ExcludedFlower[]; isolatedCoords: string[]; score: FormationScore; chosenFormation: Formation } {
   // 按来源+优先级整理花系（用于分配）。
   const prioritized = [...speciesList].sort(compareSpeciesPriority);
@@ -793,6 +1492,7 @@ function runAllocation(
 
       const res = solveSpeciesFormation(subGrid, fm, eligibleStock, sp.recipes, album, {
         placeUnpaired: false,
+        recipeGoals,
       });
       for (const [k, pl] of Object.entries(res.layout)) {
         layout[k] = pl;
@@ -858,6 +1558,7 @@ function runAllocation(
       const eligibleStock = filterStockByField(spRem, extraAlloc.spec);
       const res = solveSpeciesFormation(subGrid, fm, eligibleStock, spMeta.recipes, album, {
         placeUnpaired: false,
+        recipeGoals,
       });
       if (Object.keys(res.layout).length === 0) break;
       for (const [k, pl] of Object.entries(res.layout)) {
@@ -1069,13 +1770,21 @@ export function planMultiFieldInitial(
   }
 
   const speciesList: SpeciesMeta[] = [];
+  let recipeGoals: Map<string, number> | undefined;
+  if (g.mode === 'balanced') {
+    recipeGoals = new Map<string, number>();
+    for (const t of buildTasks(g, [])) {
+      recipeGoals.set(t.id, Math.max(0, t.goal ?? 0));
+    }
+  }
   for (const [sp, stock] of bySpecies) {
     const rs = recipesBySpecies.get(sp) ?? [];
-    speciesList.push(estimateSpeciesDemand(sp, stock, rs, album));
+    speciesList.push(estimateSpeciesDemand(sp, stock, rs, album, recipeGoals));
   }
 
-  // 3) 若目标为 optimal，则同时运行 4 种阵型并按统一评分择优；compact 变体仅在严格提升覆盖时采用。
-  const formationsToTry: Array<{ fm: Formation; compact: boolean }> =
+  // 3) 若目标为 optimal，则同时运行 4 种阵型并按统一评分择优；
+  //    同时保留原 runAllocation 与需求匹配局部交换优化 runAllocationMatched 两个候选，确保零退化。
+  const baseFormations: Array<{ fm: Formation; compact: boolean }> =
     targetFormation === 'optimal'
       ? [
           { fm: 'dense', compact: false },
@@ -1089,17 +1798,38 @@ export function planMultiFieldInitial(
           { fm: targetFormation, compact: true },
         ];
 
+  const hasMultiSingle = specs.filter((s) => !s.policy.mix && s.plantSlots > 0).length > 1 && speciesList.length > 1;
+  const candidateRuns: Array<{ fm: Formation; compact: boolean; matched: boolean }> = [];
+  for (const cand of baseFormations) {
+    candidateRuns.push({ ...cand, matched: false });
+    if (hasMultiSingle && !cand.compact) {
+      candidateRuns.push({ ...cand, matched: true });
+    }
+  }
+
   let best: ReturnType<typeof runAllocation> | null = null;
-  for (const cand of formationsToTry) {
-    const res = runAllocation(
-      specs,
-      speciesList,
-      cand.fm,
-      album,
-      terminalExcluded,
-      usableRecipes,
-      cand.compact,
-    );
+  for (const cand of candidateRuns) {
+    const res = cand.matched
+      ? runAllocationMatched(
+          specs,
+          speciesList,
+          cand.fm,
+          album,
+          terminalExcluded,
+          usableRecipes,
+          cand.compact,
+          recipeGoals,
+        )
+      : runAllocation(
+          specs,
+          speciesList,
+          cand.fm,
+          album,
+          terminalExcluded,
+          usableRecipes,
+          cand.compact,
+          recipeGoals,
+        );
     if (!best) {
       best = res;
       continue;

@@ -17,16 +17,29 @@ import type {
   Stock,
 } from './model';
 import {
-  hardParentStageAllowed,
   hardPlantCellAllowed,
-  hardSpaceCellAllowed,
   newRecipeRuleViolations,
   normalizeGardenV2,
   planGarden,
   recipeSpeciesValid,
 } from './placement';
-import { neighbors, policyFor, recipeKey, speciesOf } from './tasks';
-import { requiresStrictRows } from './zones';
+import {
+  checkGroupFieldPolicies,
+  checkGroupHard,
+  groupRequiresStrictRows,
+  isKeptGroup,
+  isKeptParent,
+  recordGroupFieldPolicies,
+  resolveGroupContexts,
+  skipSpaceBlankFor,
+} from './group-rules';
+import { policyFor, recipeKey, speciesOf } from './tasks';
+import {
+  allowsPartitionedMix,
+  partitionColumnAllowsSpecies,
+  requiresStrictRows,
+  validateFieldPartitionedMix,
+} from './zones';
 
 /* ------------------------------------------------------------------ */
 /* 基础常量与坐标工具                                                   */
@@ -656,13 +669,6 @@ function fieldAtPoint(g: Garden, x: number, y: number): Field | null {
   return null;
 }
 
-function sharedFieldAt(g: Garden, a: CoordInfo, b: CoordInfo): Field | null {
-  for (const field of g.fields ?? []) {
-    if (containsPoint(field, a.x, a.y) && containsPoint(field, b.x, b.y)) return field;
-  }
-  return null;
-}
-
 function matchesCategory(list: string[], id: string): boolean {
   if (list.includes(id)) return true;
   const species = speciesOf(id);
@@ -698,30 +704,26 @@ function checkPhaseTarget(
   // 初始重排允许中间步骤暂时混种，结束后统一校验最终布局的分区与奇数行。
   if (phase !== 'initial' && !policy.mix && currentLayout) {
     const mySpecies = speciesOf(plant.id);
-    for (const [key, other] of Object.entries(currentLayout)) {
-      if (!other) continue;
-      const pos = parseCoord(key);
-      if (!pos) continue;
-      if (!containsPoint(field, pos.x, pos.y)) continue;
-      if (key === to.key) continue;
-      if (speciesOf(other.id) !== mySpecies) {
-        return '目标格所在花田未允许混种';
+    if (allowsPartitionedMix(field, policy)) {
+      const colOk = partitionColumnAllowsSpecies(field, currentLayout, to.x - field.x, mySpecies);
+      if (!colOk) return '目标格不符合分区混种两列隔离规则';
+    } else {
+      for (const [key, other] of Object.entries(currentLayout)) {
+        if (!other) continue;
+        const pos = parseCoord(key);
+        if (!pos) continue;
+        if (!containsPoint(field, pos.x, pos.y)) continue;
+        if (key === to.key) continue;
+        if (speciesOf(other.id) !== mySpecies) {
+          return '目标格所在花田未允许混种';
+        }
       }
     }
   }
   return null;
 }
 
-function spaceFitsPair(board: Board, space: CoordInfo, a: CoordInfo, b: CoordInfo): boolean {
-  const near = (parent: CoordInfo): boolean => {
-    const distance = geometricDistance(space.x - parent.x, space.y - parent.y, board.diagonal);
-    return distance >= 1 && distance <= board.dist;
-  };
-  if (board.g.rules.spawn === 'either') return near(a) || near(b);
-  return near(a) && near(b);
-}
-
-function validatePhasedGroups(g: Garden, board: Board, plan: Plan, layout: Layout): void {
+function validatePhasedGroups(g: Garden, plan: Plan, layout: Layout): void {
   const rawGroups: unknown = plan.groups;
   if (!Array.isArray(rawGroups)) throw new Error('方案非法：缺少繁育组列表');
   const groups = rawGroups as unknown[];
@@ -739,11 +741,10 @@ function validatePhasedGroups(g: Garden, board: Board, plan: Plan, layout: Layou
   const recipeKeys = new Set(
     available(g).map((recipe) => recipeKey(recipe.a, recipe.b, recipe.child)),
   );
-  const eligiblePlant = Array.isArray(g.rules.eligible) && g.rules.eligible.includes('plant');
   const usedParents = new Set<string>();
   const usedSpaces = new Set<string>();
-  const fieldKeys = new Map<Field, Set<string>>();
-  const fieldSpecies = new Map<Field, Set<string>>();
+  const fieldSpecies = new Map<string, Set<string>>();
+  const fieldRecipes = new Map<string, Set<string>>();
   const touched = new Set<string>();
   for (const rawStep of Array.isArray(plan.steps) ? plan.steps : []) {
     if (!rawStep || typeof rawStep !== 'object') continue;
@@ -751,14 +752,10 @@ function validatePhasedGroups(g: Garden, board: Board, plan: Plan, layout: Layou
     if (typeof step.from === 'string') touched.add(step.from);
     if (typeof step.to === 'string') touched.add(step.to);
   }
-  const keptParent = (key: string, plant: Plant): boolean => {
+  const legacyCell = (key: string, plant: Plant): boolean => {
+    if (!isKeptParent(g, layout, plan.phase, touched, key)) return false;
     const old = g.layout?.[key];
-    return (
-      old !== undefined &&
-      old.id === plant.id &&
-      old.stage === plant.stage &&
-      !touched.has(key)
-    );
+    return old !== undefined && old.id === plant.id && old.stage === plant.stage;
   };
 
   for (let i = 0; i < groups.length; i++) {
@@ -783,119 +780,65 @@ function validatePhasedGroups(g: Garden, board: Board, plan: Plan, layout: Layou
     const keyB = candidate.b;
     const keySpace = candidate.space;
     const child = candidate.child;
-    const posA = parseCoord(keyA);
-    const posB = parseCoord(keyB);
-    const posSpace = parseCoord(keySpace);
-    if (!posA || !posB || !posSpace) throw new Error(`${label}非法：坐标格式错误`);
-    const a: CoordInfo = { key: keyA, x: posA.x, y: posA.y };
-    const b: CoordInfo = { key: keyB, x: posB.x, y: posB.y };
-    const space: CoordInfo = { key: keySpace, x: posSpace.x, y: posSpace.y };
     if (keyA === keyB) throw new Error(`${label}非法：两亲本不能在同一格`);
     if (usedParents.has(keyA) || usedParents.has(keyB)) {
       throw new Error(`${label}非法：亲本被重复使用`);
     }
     if (usedSpaces.has(keySpace)) throw new Error(`${label}非法：子代空位重复`);
+    const groupObj: Group = { a: keyA, b: keyB, space: keySpace, child };
+    const resolved = resolveGroupContexts(g, groupObj);
+    if (!resolved.ok) throw new Error(`${label}非法：${resolved.failure.message}`);
+    const cells = resolved.cells;
     const plantA = layout[keyA];
     const plantB = layout[keyB];
     if (!plantA || !plantB) throw new Error(`${label}非法：亲本位置没有花株`);
-    if (
-      !eligiblePlant ||
-      !hardParentStageAllowed(g, plantA.stage) ||
-      !hardParentStageAllowed(g, plantB.stage)
-    ) {
-      throw new Error(`${label}非法：亲本必须为可用成熟花株`);
-    }
-    const tileA = g.tiles?.[keyA];
-    const tileB = g.tiles?.[keyB];
-    if (
-      tileA === 'road' ||
-      tileA === 'block' ||
-      tileA === 'off' ||
-      tileA === 'reserve' ||
-      tileB === 'road' ||
-      tileB === 'block' ||
-      tileB === 'off' ||
-      tileB === 'reserve'
-    ) {
-      throw new Error(`${label}非法：亲本格不可用`);
-    }
-    const field = sharedFieldAt(g, a, b);
-    if (!field) throw new Error(`${label}非法：两亲本不在同一花田`);
-    if (!containsPoint(field, space.x, space.y)) {
-      throw new Error(`${label}非法：子代空位与亲本不在同一花田`);
-    }
-    const policy = policyFor(g, field);
-    if (policy.role !== 'breed' || policy.template === 'storage') {
-      throw new Error(`${label}非法：花田用途或模板不可用于繁育`);
-    }
-    const keepA = keptParent(keyA, plantA);
-    const keepB = keptParent(keyB, plantB);
-    const keptGroup = keepA && keepB && !touched.has(keySpace);
+    const keepA = legacyCell(keyA, plantA);
+    const keepB = legacyCell(keyB, plantB);
+    const keptGroup = isKeptGroup(g, layout, plan.phase, touched, groupObj);
     const allowPartition = allowsInitialDefaultPartition(g, plan.phase);
-    if (
-      (!keepA && !hardPlantCellAllowed(g, field, policy, a.x, a.y, plantA.id, allowPartition)) ||
-      (!keepB && !hardPlantCellAllowed(g, field, policy, b.x, b.y, plantB.id, allowPartition)) ||
-      (!keepA && !policyAllowsPlant(policy, plantA.id)) ||
-      (!keepB && !policyAllowsPlant(policy, plantB.id))
-    ) {
-      throw new Error(`${label}非法：亲本不符合花田位置或允许品类`);
-    }
-    const strictRows = requiresStrictRows(g, field, policy);
-    const horizontalPair =
-      posA.y === posB.y && Math.abs(posA.x - posB.x) === 1;
-    if (strictRows && !keptGroup) {
-      if (!horizontalPair) throw new Error(`${label}非法：规划亲本必须同行左右相邻`);
-    } else if (!neighbors(g, keyA, keyB)) {
-      throw new Error(`${label}非法：两亲本不相邻`);
-    }
-    if (g.rules.isolate && !groupIsIsolatedWith(board, layout, a, b)) {
-      throw new Error(`${label}非法：隔离规则下亲本邻近其他花株`);
-    }
+    const strictRows = groupRequiresStrictRows(g, cells);
+    const checked = checkGroupHard(
+      g,
+      groupObj,
+      {
+        layout,
+        allowDefaultPartition: allowPartition,
+        legacyA: keepA,
+        legacyB: keepB,
+        requireHorizontal: strictRows && !keptGroup,
+        skipSpaceBlank: skipSpaceBlankFor(allowPartition, cells.space),
+        forbidLockedField: !keptGroup,
+        checkIsolation: true,
+      },
+    );
+    if (!checked.ok) throw new Error(`${label}非法：${checked.failure.message}`);
     const recipe = recipeKey(plantA.id, plantB.id, child);
     if (!recipeKeys.has(recipe)) {
       throw new Error(`${label}非法：没有对应的可用配方`);
     }
-    if (layout[keySpace]) throw new Error(`${label}非法：子代空位已被占用`);
-    if (!board.canReserveSpace(keySpace, space.x, space.y)) {
-      throw new Error(`${label}非法：子代空位不可用或已锁定`);
-    }
-    if (!hardSpaceCellAllowed(g, field, policy, space.x, space.y, allowPartition)) {
-      throw new Error(`${label}非法：子代空位位于隔离列或不可用区域`);
-    }
-    if (!spaceFitsPair(board, space, a, b)) {
-      throw new Error(`${label}非法：子代空位不在有效范围`);
-    }
     const taskSpecies = speciesOf(plantA.id);
-    let speciesSet = fieldSpecies.get(field);
-    if (!speciesSet) {
-      speciesSet = new Set<string>();
-      fieldSpecies.set(field, speciesSet);
+    const policyFail = checkGroupFieldPolicies(
+      g,
+      layout,
+      cells,
+      groupObj,
+      taskSpecies,
+      recipe,
+      fieldSpecies,
+      fieldRecipes,
+      { keptGroup, legacyCell },
+    );
+    if (policyFail) {
+      throw new Error(`${label}非法：${policyFail.message}`);
     }
-    if (!keptGroup && !policy.mix && speciesSet.size > 0 && !speciesSet.has(taskSpecies)) {
-      throw new Error(`${label}非法：花田未允许混种`);
-    }
-    speciesSet.add(taskSpecies);
-
-    let keys = fieldKeys.get(field);
-    if (!keys) {
-      keys = new Set<string>();
-      fieldKeys.set(field, keys);
-    }
-    keys.add(recipe);
-    if (!keptGroup && policy.maxTasks !== null && policy.maxTasks !== undefined) {
-      const rawMax = Number(policy.maxTasks);
-      const maxTasks = Number.isFinite(rawMax) ? Math.max(0, Math.floor(rawMax)) : Infinity;
-      if (keys.size > maxTasks) {
-        throw new Error(`${label}非法：超过花田配方数上限（${maxTasks}）`);
-      }
-    }
+    recordGroupFieldPolicies(cells, taskSpecies, recipe, fieldSpecies, fieldRecipes);
     usedParents.add(keyA);
     usedParents.add(keyB);
     usedSpaces.add(keySpace);
   }
 }
 
-function validateInitialLayout(g: Garden, layout: Layout): void {
+function validateInitialLayout(g: Garden, layout: Layout, groups?: readonly Group[]): void {
   const speciesByField = new Map<string, Set<string>>();
   const lockedSpeciesByField = new Map<string, Set<string>>();
   for (const [key, plant] of Object.entries(layout)) {
@@ -913,6 +856,7 @@ function validateInitialLayout(g: Garden, layout: Layout): void {
     }
     lockedSet.add(sp);
   }
+  const partitionedFieldsChecked = new Set<string>();
   for (const [key, plant] of Object.entries(layout)) {
     const pos = parseCoord(key);
     if (!pos) throw new Error(`方案非法：格子 ${key} 坐标无效`);
@@ -926,6 +870,14 @@ function validateInitialLayout(g: Garden, layout: Layout): void {
     }
     if (!hardPlantCellAllowed(g, field, policy, pos.x, pos.y, plant.id, allowsInitialDefaultPartition(g, 'initial'))) {
       throw new Error(`方案非法：${field.name} ${key} 不符合阵型或区域品类`);
+    }
+    if (!policy.mix && allowsPartitionedMix(field, policy)) {
+      if (!partitionedFieldsChecked.has(field.id)) {
+        partitionedFieldsChecked.add(field.id);
+        const check = validateFieldPartitionedMix(field, layout, groups);
+        if (!check.ok) throw new Error(`方案非法：${check.message}`);
+      }
+      continue;
     }
     let set = speciesByField.get(field.id);
     if (!set) {
@@ -1093,8 +1045,8 @@ export function applyPlan(g: Garden, p: Plan): Garden {
     }
   }
 
-  if (phased) validatePhasedGroups(gNorm, board, p, layout);
-  if (phase === 'initial') validateInitialLayout(gNorm, layout);
+  if (phased) validatePhasedGroups(gNorm, p, layout);
+  if (phase === 'initial') validateInitialLayout(gNorm, layout, p.groups);
   {
     const ruleIssues = newRecipeRuleViolations(gNorm, layout, p.steps).filter((item) => {
       const pt = parseCoord(item.leftKey);

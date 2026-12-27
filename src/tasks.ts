@@ -69,10 +69,10 @@ export function recipeKey(a: string, b: string, child: string): string {
 type Point = { x: number; y: number };
 
 function parsePoint(key: string): Point | null {
-  const parts = key.split(',');
-  if (parts.length !== 2) return null;
-  const x = Number(parts[0]);
-  const y = Number(parts[1]);
+  const comma = key.indexOf(',');
+  if (comma <= 0 || comma === key.length - 1 || key.indexOf(',', comma + 1) >= 0) return null;
+  const x = Number(key.slice(0, comma));
+  const y = Number(key.slice(comma + 1));
   if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
   return { x, y };
 }
@@ -83,11 +83,17 @@ function inField(f: Field, x: number, y: number): boolean {
 
 /** 全局坐标键是否相邻；按规则的 distance 与 diagonal 判定。 */
 export function neighbors(g: Garden, a: string, b: string): boolean {
-  const pa = parsePoint(a);
-  const pb = parsePoint(b);
-  if (!pa || !pb) return false;
-  const dx = Math.abs(pa.x - pb.x);
-  const dy = Math.abs(pa.y - pb.y);
+  const ca = a.indexOf(',');
+  if (ca <= 0 || ca === a.length - 1) return false;
+  const cb = b.indexOf(',');
+  if (cb <= 0 || cb === b.length - 1) return false;
+  const ax = Number(a.slice(0, ca));
+  const ay = Number(a.slice(ca + 1));
+  const bx = Number(b.slice(0, cb));
+  const by = Number(b.slice(cb + 1));
+  if (!Number.isFinite(ax) || !Number.isFinite(ay) || !Number.isFinite(bx) || !Number.isFinite(by)) return false;
+  const dx = Math.abs(ax - bx);
+  const dy = Math.abs(ay - by);
   const d = Math.max(0, g.rules.distance);
   if (d === 0 || (dx === 0 && dy === 0)) return false;
   if (!g.rules.diagonal && dx !== 0 && dy !== 0) return false;
@@ -247,10 +253,15 @@ function modeFit(g: Garden, t: Task): number {
   }
 }
 
-/** 田与任务的适配度；硬禁配返回 -Infinity，越大越适合。 */
-export function affinity(g: Garden, f: Field, t: Task): number {
-  const p = policyFor(g, f);
-  const code = fieldCode(g, f);
+function affinityFast(
+  g: Garden,
+  f: Field,
+  p: Policy,
+  code: string,
+  existing: ReadonlySet<string>,
+  t: Task,
+  capCache?: Map<string, number>,
+): number {
   if (p.role !== 'breed' || p.template === 'storage') return -Infinity;
   if (p.allowed.length > 0 && !matches(p.allowed, t)) return -Infinity;
   if (p.purposeLocked && p.allowed.length === 0 && p.preferred.length > 0 && !matches(p.preferred, t)) {
@@ -260,8 +271,18 @@ export function affinity(g: Garden, f: Field, t: Task): number {
   if (!fieldAllowsId(g, f, p, code, t.a) || !fieldAllowsId(g, f, p, code, t.b)) {
     return -Infinity;
   }
-  if (capacityFor(g, f, p, code, t.a) < 1) return -Infinity;
-  const existing = layoutSpecies(g, f);
+  let capA: number;
+  if (capCache) {
+    const cached = capCache.get(t.a);
+    if (cached !== undefined) capA = cached;
+    else {
+      capA = capacityFor(g, f, p, code, t.a);
+      capCache.set(t.a, capA);
+    }
+  } else {
+    capA = capacityFor(g, f, p, code, t.a);
+  }
+  if (capA < 1) return -Infinity;
   let score = 0;
   if (p.preferred.length > 0) {
     if (matches(p.preferred, t)) score += 100;
@@ -272,6 +293,13 @@ export function affinity(g: Garden, f: Field, t: Task): number {
   score += modeFit(g, t);
   if (existing.has(t.species)) score += 5;
   return score;
+}
+
+/** 田与任务的适配度；硬禁配返回 -Infinity，越大越适合。 */
+export function affinity(g: Garden, f: Field, t: Task): number {
+  const p = policyFor(g, f);
+  const code = fieldCode(g, f);
+  return affinityFast(g, f, p, code, layoutSpecies(g, f), t);
 }
 
 function usable(g: Garden, r: Recipe): boolean {
@@ -362,9 +390,105 @@ type BalancedGoalResult = {
   depthByFlower: Map<string, number>;
 };
 
+function routePotential(task: Task, supply: Map<string, number>): number {
+  if (task.self) return Math.floor((supply.get(task.a) ?? 0) / 2);
+  return Math.min(supply.get(task.a) ?? 0, supply.get(task.b) ?? 0);
+}
+
+function consumeRouteSupply(task: Task, supply: Map<string, number>, take: number): void {
+  if (take <= 0) return;
+  if (task.self) {
+    supply.set(task.a, Math.max(0, (supply.get(task.a) ?? 0) - take * 2));
+    return;
+  }
+  supply.set(task.a, Math.max(0, (supply.get(task.a) ?? 0) - take));
+  supply.set(task.b, Math.max(0, (supply.get(task.b) ?? 0) - take));
+}
+
+type RouteAllocation = { alloc: Map<string, number>; filled: number; tie: number };
+
+/**
+ * 为同一子代的多条产出路线分配新增组数。
+ * 供应池是扣掉现有组亲本后的成熟亲本数量；枚举路线顺序求可形成的最大组数，
+ * 同分时优先复用已有组路线，其次优先使用非自交路线，避免只保留一条主路线饿死其他真实配方。
+ */
+function allocateRouteGoals(routes: Task[], extra: number, supply: Map<string, number>): Map<string, number> {
+  const allocation = new Map<string, number>();
+  for (const t of routes) allocation.set(t.id, 0);
+  if (routes.length === 0 || extra <= 0) return allocation;
+
+  const simulate = (order: Task[]): RouteAllocation => {
+    const rem = new Map(supply);
+    const alloc = new Map<string, number>();
+    let left = extra;
+    let tie = 0;
+    for (const t of order) {
+      if (left <= 0) break;
+      const take = Math.min(left, routePotential(t, rem));
+      if (take <= 0) continue;
+      consumeRouteSupply(t, rem, take);
+      alloc.set(t.id, take);
+      left -= take;
+      tie += take * ((t.current > 0 ? 1_000_000 : 0) + (t.self ? 0 : 10_000));
+    }
+    return { alloc, filled: extra - left, tie };
+  };
+
+  const orders: Task[][] = [];
+  if (routes.length <= 6) {
+    const permute = (prefix: Task[], rest: Task[]): void => {
+      if (rest.length === 0) {
+        orders.push(prefix);
+        return;
+      }
+      for (let i = 0; i < rest.length; i += 1) {
+        permute([...prefix, rest[i] as Task], [...rest.slice(0, i), ...rest.slice(i + 1)]);
+      }
+    };
+    permute([], routes);
+  } else {
+    orders.push(routes, [...routes].sort((a, b) => routePotential(b, supply) - routePotential(a, supply)));
+  }
+
+  let best: RouteAllocation | null = null;
+  for (const order of orders) {
+    const result = simulate(order);
+    if (
+      !best ||
+      result.filled > best.filled ||
+      (result.filled === best.filled && result.tie > best.tie)
+    ) {
+      best = result;
+    }
+  }
+  if (best) {
+    for (const [id, count] of best.alloc) allocation.set(id, count);
+    // 目标总量可能大于现有亲本能立即形成的组数（前置亲本还能通过扩繁补足）。
+    // 剩余目标是“期望组数”，交给当前最能承接的路线，后续需求迭代会为它扩繁前置亲本。
+    const leftover = extra - best.filled;
+    if (leftover > 0) {
+      let primary: Task | null = null;
+      let primaryScore = Number.NEGATIVE_INFINITY;
+      for (let index = 0; index < routes.length; index += 1) {
+        const t = routes[index] as Task;
+        const got = best.alloc.get(t.id) ?? 0;
+        if (best.filled > 0 && got === 0) continue;
+        const score =
+          (t.current > 0 ? 1_000_000 : 0) + (t.self ? 0 : 10_000) + got * 100 - index;
+        if (score > primaryScore) {
+          primaryScore = score;
+          primary = t;
+        }
+      }
+      if (primary) allocation.set(primary.id, (allocation.get(primary.id) ?? 0) + leftover);
+    }
+  }
+  return allocation;
+}
+
 /**
  * 均衡繁育：从每个未解锁目标反推前置亲本需求。
- * - 未解锁且可生产的目标：每个花种争取 goalGroups 组（含现有组）。
+ * - 未解锁且可生产的目标：每个花种争取 goalGroups 组（含现有组），同子代多条产出路线共享这个目标总量。
  * - 已解锁但有下游需求的前置：按缺口反推生产组数，库存足够后不再扩繁。
  * - 已完成且无后续用途：目标仅保留现有组，不新增。
  */
@@ -378,30 +502,21 @@ function applyBalancedGoals(
   const goalCap = goalGroupsOf(g);
   const maxPrecursor = goalCap * 2;
 
-  // 每个可生产花种选一条主路线：优先已有组合，其次当前成熟亲本更充足，最后按稳定顺序。
-  const routeByFlower = new Map<string, Task>();
+  const tasksByChild = new Map<string, Task[]>();
   for (const t of tasks) {
-    const prev = routeByFlower.get(t.child);
-    if (!prev) {
-      routeByFlower.set(t.child, t);
-      continue;
-    }
-    const score = (x: Task): number => {
-      const ma = mature.get(x.a) ?? 0;
-      const mb = x.self ? ma : mature.get(x.b) ?? 0;
-      const afford = x.self ? Math.min(ma, mb) >= 2 : ma >= 1 && mb >= 1;
-      return (x.current > 0 ? 1_000_000 : 0) + (afford ? 10_000 : 0) + Math.min(ma, mb) * 10 + x.current;
-    };
-    if (score(t) > score(prev)) routeByFlower.set(t.child, t);
+    const list = tasksByChild.get(t.child);
+    if (list) list.push(t);
+    else tasksByChild.set(t.child, [t]);
+  }
+
+  // 现有组已经占用的成熟亲本不能再次用于新增组。
+  const baseSupply = new Map(mature);
+  for (const t of tasks) {
+    if (t.current > 0) consumeRouteSupply(t, baseSupply, t.current);
   }
 
   const targetByTask = new Map<string, number>();
   for (const t of tasks) targetByTask.set(t.id, t.current);
-
-  const currentByFlower = new Map<string, number>();
-  for (const t of tasks) {
-    currentByFlower.set(t.child, (currentByFlower.get(t.child) ?? 0) + t.current);
-  }
 
   // 迭代：已安排组数 → 成熟亲本需求 → 前置生产缺口 → 更新目标组数 → 重新汇总需求。
   // 每组后续视为最终提供 1 株可用后代（保守估计），因此已有的组也计入未来供给；
@@ -421,36 +536,39 @@ function applyBalancedGoals(
       }
     }
     let changed = false;
-    for (const [flower, route] of routeByFlower) {
+    for (const [flower, routes] of tasksByChild) {
       const isTarget = !g.album.includes(flower);
+      const currentTotal = routes.reduce((sum, t) => sum + t.current, 0);
       const shortage = Math.max(0, (demand.get(flower) ?? 0) - (mature.get(flower) ?? 0));
-      const currentTotal = currentByFlower.get(flower) ?? route.current;
       // 目标花种至少争取 goalCap 组；已解锁前置按下游缺口补足生产组数，
-      // 但总规模不超过 2×目标组数，避免前置无限扩张。
+      // 但总规模不超过 2×目标组数，避免前置无限扩张。同子代所有路线共享这个总量。
       const desiredTotal = Math.max(
         currentTotal,
-        isTarget ? goalCap : route.current,
+        isTarget ? goalCap : 0,
         Math.min(maxPrecursor, shortage),
       );
-      const desired = route.current + Math.max(0, desiredTotal - currentTotal);
-      const prev = targetByTask.get(route.id) ?? route.current;
-      if (desired > prev) {
-        targetByTask.set(route.id, desired);
-        changed = true;
+      const extra = Math.max(0, desiredTotal - currentTotal);
+      const allocation = allocateRouteGoals(routes, extra, baseSupply);
+      for (const t of routes) {
+        const next = t.current + (allocation.get(t.id) ?? 0);
+        const prev = targetByTask.get(t.id) ?? t.current;
+        if (next !== prev) {
+          targetByTask.set(t.id, next);
+          if (next > prev) changed = true;
+        }
       }
     }
     if (!changed) break;
   }
 
   for (const t of tasks) {
-    const goal = Math.max(t.current, targetByTask.get(t.id) ?? t.current);
-    t.goal = goal;
+    t.goal = Math.max(t.current, targetByTask.get(t.id) ?? t.current);
   }
 
-  // 目标/前置层级：0 为未解锁目标，1 为直接亲本，依次递增。
+  // 目标/前置层级：0 为未解锁目标，1 为直接亲本，依次递增；多路线的亲本都计入 BFS。
   const depthByFlower = new Map<string, number>();
   const queue: string[] = [];
-  for (const flower of routeByFlower.keys()) {
+  for (const flower of tasksByChild.keys()) {
     if (!g.album.includes(flower)) {
       depthByFlower.set(flower, 0);
       queue.push(flower);
@@ -462,12 +580,12 @@ function applyBalancedGoals(
     head += 1;
     const depth = depthByFlower.get(flower) ?? 0;
     if (depth > 12) break;
-    const route = routeByFlower.get(flower);
-    if (!route) continue;
-    for (const parent of route.self ? [route.a] : [route.a, route.b]) {
-      if (!depthByFlower.has(parent)) {
-        depthByFlower.set(parent, depth + 1);
-        queue.push(parent);
+    for (const route of tasksByChild.get(flower) ?? []) {
+      for (const parent of route.self ? [route.a] : [route.a, route.b]) {
+        if (!depthByFlower.has(parent)) {
+          depthByFlower.set(parent, depth + 1);
+          queue.push(parent);
+        }
       }
     }
   }
@@ -594,14 +712,26 @@ type FieldState = {
   used: number;
   speciesUsed: Map<string, number>;
   taskIds: Set<string>;
+  existingSpecies: Set<string>;
+  capCache: Map<string, number>;
 };
 
 function fieldTaskCapacity(g: Garden, s: FieldState, t: Task): number {
   if (s.field.locked) return 0;
   if (s.policy.role !== 'breed' || s.policy.template === 'storage') return 0;
-  const cap = capacityFor(g, s.field, s.policy, s.code, t.a);
-  const capB = capacityFor(g, s.field, s.policy, s.code, t.b);
-  return Math.min(cap, capB);
+  let capA = s.capCache.get(t.a);
+  if (capA === undefined) {
+    capA = capacityFor(g, s.field, s.policy, s.code, t.a);
+    s.capCache.set(t.a, capA);
+  }
+  if (capA <= 0) return 0;
+  if (t.a === t.b) return capA;
+  let capB = s.capCache.get(t.b);
+  if (capB === undefined) {
+    capB = capacityFor(g, s.field, s.policy, s.code, t.b);
+    s.capCache.set(t.b, capB);
+  }
+  return Math.min(capA, capB);
 }
 
 function stateCanTake(g: Garden, s: FieldState, t: Task): boolean {
@@ -660,10 +790,12 @@ export function buildTasks(g: Garden, groups: Group[] = []): Task[] {
     });
   }
 
+  // 一次遍历布局建立每块田已有品类索引（避免在 assignOne 中重复 O(|layout|) 扫描）。
+  const stateById = new Map<string, FieldState>();
   const states: FieldState[] = g.fields.map((field) => {
     const policy = policyFor(g, field);
     const code = fieldCode(g, field);
-    return {
+    const st: FieldState = {
       field,
       code,
       policy,
@@ -671,8 +803,29 @@ export function buildTasks(g: Garden, groups: Group[] = []): Task[] {
       used: 0,
       speciesUsed: new Map<string, number>(),
       taskIds: new Set<string>(),
+      existingSpecies: new Set<string>(),
+      capCache: new Map<string, number>(),
     };
+    stateById.set(field.id, st);
+    return st;
   });
+  const fieldAtCoord = new Map<string, FieldState>();
+  for (const st of states) {
+    const f = st.field;
+    if (f.w <= 0 || f.h <= 0) continue;
+    for (let y = f.y; y < f.y + f.h; y += 1) {
+      for (let x = f.x; x < f.x + f.w; x += 1) {
+        const k = `${x},${y}`;
+        if (!fieldAtCoord.has(k)) fieldAtCoord.set(k, st);
+      }
+    }
+  }
+  for (const [k, pl] of Object.entries(g.layout)) {
+    const st = fieldAtCoord.get(k);
+    if (!st) continue;
+    const sp = speciesOf(pl.id);
+    if (sp) st.existingSpecies.add(sp);
+  }
   const byKey = new Map(tasks.map((t) => [t.id, t] as const));
   const remaining = new Map(mature);
   const usedCoords = new Set<string>();
@@ -697,12 +850,10 @@ export function buildTasks(g: Garden, groups: Group[] = []): Task[] {
     const sp = parsePoint(grp.space);
     if (!p1 || !p2 || !sp) continue;
     if (!neighbors(g, grp.a, grp.b)) continue;
-    const spField = g.fields.find((f) => inField(f, sp.x, sp.y));
-    if (!spField) continue;
-    const spPolicy = policyFor(g, spField);
-    const spCode = fieldCode(g, spField);
-    if (spPolicy.role !== 'breed' || spPolicy.template === 'storage') continue;
-    if (!spaceCellAllows(g, spField, spPolicy, spCode, sp.x, sp.y)) continue;
+    const st = fieldAtCoord.get(grp.space);
+    if (!st) continue;
+    if (st.policy.role !== 'breed' || st.policy.template === 'storage') continue;
+    if (!spaceCellAllows(g, st.field, st.policy, st.code, sp.x, sp.y)) continue;
     if (g.layout[grp.space] !== undefined) continue;
     if (!canAfford(remaining, task)) continue;
     consume(remaining, task);
@@ -710,14 +861,12 @@ export function buildTasks(g: Garden, groups: Group[] = []): Task[] {
     usedCoords.add(grp.b);
     task.current += 1;
     task.spaces += 1;
-    const st = states.find((s) => s.field.id === spField.id);
-    if (st) {
-      st.used += 1;
-      st.speciesUsed.set(task.species, (st.speciesUsed.get(task.species) ?? 0) + 1);
-      st.taskIds.add(task.id);
-    }
-    pushField(task.id, spField.id);
+    st.used += 1;
+    st.speciesUsed.set(task.species, (st.speciesUsed.get(task.species) ?? 0) + 1);
+    st.taskIds.add(task.id);
+    pushField(task.id, st.field.id);
   }
+  void stateById;
 
   let balancedDepth: Map<string, number> | undefined;
   if (g.mode === 'balanced') {
@@ -751,7 +900,7 @@ export function buildTasks(g: Garden, groups: Group[] = []): Task[] {
     let bestScore = -Infinity;
     for (const s of states) {
       if (!stateCanTake(g, s, t)) continue;
-      const score = affinity(g, s.field, t);
+      const score = affinityFast(g, s.field, s.policy, s.code, s.existingSpecies, t, s.capCache);
       if (Number.isFinite(score) && score > bestScore) {
         bestScore = score;
         best = s;

@@ -4,6 +4,7 @@ import type { Report } from './inspection';
 import type { Garden, Group, Stage } from './model';
 import type { Task } from './tasks';
 import { fieldCode, recipeKey, speciesOf } from './tasks';
+import { summarizeProduction } from './production';
 
 const STAGES: Stage[] = ['seed', 'seedling', 'bud', 'plant'];
 const FLOWER_MAP = new Map(flowers.map((flower) => [flower.id, flower] as const));
@@ -147,6 +148,11 @@ export function PlanSummary({ garden, layout, report, baseline, title, newRareId
 
   const remaining = useMemo(() => remainingRows(garden, layout), [garden, layout]);
   const remainingTotal = remaining.reduce((sum, row) => sum + row.total, 0);
+  const prodSummary = useMemo(() => summarizeProduction(garden, layout), [garden, layout]);
+  const baselineProdSummary = useMemo(
+    () => (baseline ? summarizeProduction(garden, garden.layout) : undefined),
+    [baseline, garden],
+  );
 
   const tasksById = useMemo(
     () => new Map(report.tasks.map((task) => [task.id, task] as const)),
@@ -167,6 +173,7 @@ export function PlanSummary({ garden, layout, report, baseline, title, newRareId
       before: baseline ? goldPathTaskCount(baseline, garden.layout) : undefined,
       after: goldPathTaskCount(report, layout),
     },
+    { label: '普通花预计日产', before: baselineProdSummary?.ordinaryDailyYield, after: prodSummary.ordinaryDailyYield },
     { label: '剩余库存', before: baseline?.metrics.remaining, after: report.metrics.remaining },
   ];
 

@@ -1,16 +1,46 @@
 #!/usr/bin/env node
 // 用本机 Chrome headless + CDP 打开真实产品页面，注入每日存档并截取地图/差异视图。
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 
 const ROOT = process.cwd();
-const OUT = resolve(ROOT, process.env.PEITFLOWER_SIM_OUT ?? '我的花田.local/验收-1218/deliver/花田规划-14天验收');
+const OUT = resolve(process.env.PEITFLOWER_SIM_OUT ?? resolve(tmpdir(), 'peitflower-acceptance', 'deliver', '花田规划-14天验收'));
 const SHOT_DIR = resolve(OUT, '02-每日截图');
 const URL = process.env.PEITFLOWER_URL ?? 'http://127.0.0.1:5186/';
 const PORT = Number(process.env.CDP_PORT ?? 9333);
-const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-const PROFILE = '/private/var/folders/1n/njys2zzd45l6q_6qpskg3qc40000gn/T/opencode/chrome-peitflower-shots';
+
+function resolveChrome() {
+  const envPath = process.env.PEITFLOWER_CHROME ?? process.env.CHROME_PATH;
+  if (envPath && existsSync(envPath)) return envPath;
+  const candidates = process.platform === 'darwin'
+    ? [
+        '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+        '/Applications/Chromium.app/Contents/MacOS/Chromium',
+      ]
+    : process.platform === 'win32'
+      ? [process.env.PROGRAMFILES, process.env['PROGRAMFILES(X86)'], process.env.LOCALAPPDATA]
+          .filter(Boolean)
+          .flatMap((base) => [
+            join(String(base), 'Google/Chrome/Application/chrome.exe'),
+            join(String(base), 'Microsoft/Edge/Application/msedge.exe'),
+          ])
+      : [
+          '/usr/bin/google-chrome',
+          '/usr/bin/google-chrome-stable',
+          '/usr/bin/chromium',
+          '/usr/bin/chromium-browser',
+          '/snap/bin/chromium',
+        ];
+  const found = candidates.find((candidate) => existsSync(candidate));
+  if (found) return found;
+  throw new Error('未找到 Chrome/Chromium/Edge，请通过 PEITFLOWER_CHROME 或 CHROME_PATH 指定浏览器路径');
+}
+
+const CHROME = resolveChrome();
+const PROFILE = mkdtempSync(join(tmpdir(), 'peitflower-chrome-'));
 
 mkdirSync(SHOT_DIR, { recursive: true });
 
@@ -110,8 +140,11 @@ async function openPlanner(savePath, wantDiff) {
   await waitFor(`document.querySelector('.pf-nav') && !document.querySelector('.pf-boot')`, 20000);
   await sleep(250);
   await evaluate(`(() => {
-    const btn = [...document.querySelectorAll('.pf-nav button')].find((b) => b.textContent.replace(/\\s+/g, '').includes('花田'));
-    if (!btn) throw new Error('未找到花田导航按钮');
+    const btn = [...document.querySelectorAll('.pf-nav button')].find((b) => {
+      const text = b.textContent.replace(/\\s+/g, '');
+      return text.includes('花田') || text.includes('问田');
+    });
+    if (!btn) throw new Error('未找到花田/问田导航按钮');
     btn.click();
     return true;
   })()`);
@@ -174,3 +207,8 @@ writeFileSync(resolve(OUT, '02-每日截图/截图索引.json'), JSON.stringify(
 ws.close();
 chrome.kill('SIGTERM');
 await sleep(300);
+try {
+  rmSync(PROFILE, { recursive: true, force: true });
+} catch {
+  // 临时浏览器 profile 清理失败不影响截图结果。
+}

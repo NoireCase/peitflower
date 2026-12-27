@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { defaultDailyCaps, flowers, isTerminalFlower, modes, quality, stages } from './data';
 import { recipeKey, speciesOf } from './tasks';
-import { changed, parseSave, restore } from './store';
+import { changed, load, parseSave, restore } from './store';
 import type { Garden, Mode, Recipe, Save } from './model';
 import { Bloom, type Props } from './ui';
 import './library.css';
@@ -498,8 +498,8 @@ export function Settings({
   const goalGroups = Math.max(1, Math.min(30, Math.round(g.goalGroups ?? 5)));
   const budEligible = Boolean(g.rules.budEligible);
 
-  const handleExport = () => {
-    const json = JSON.stringify(s, null, 2);
+  const handleExport = (source: Save = s) => {
+    const json = JSON.stringify(source, null, 2);
     const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -585,11 +585,17 @@ export function Settings({
             <strong>导出 JSON 存档</strong>
             <span>保存当前花田、背包、图鉴和历史快照</span>
           </div>
-          <button type="button" onClick={handleExport}>
+          <button type="button" onClick={() => handleExport()}>
             <Download size={14} />
             导出备份
           </button>
         </div>
+        <details>
+          <summary>重新开园备份</summary>
+          <button type="button" onClick={() => void load('before-wizard').then(handleExport).catch(
+            (error: unknown) => notify(error instanceof Error ? error.message : '读取备份失败'),
+          )}>导出上次开园前的完整存档</button>
+        </details>
         <div className="pfst-row">
           <div className="pfst-row-label">
             <strong>导入 JSON 存档</strong>

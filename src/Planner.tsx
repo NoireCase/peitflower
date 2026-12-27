@@ -19,12 +19,13 @@ import { flowers, isTerminalFlower, modes, quality, stages, today } from './data
 import { inspectGarden } from './inspection';
 import { buildTasks, fieldCode, goalGroupsOf, speciesOf } from './tasks';
 import { summarizeAdjustments } from './adjustments';
-import { changed, confirmPlan, dailyRemainingBudget } from './store';
+import { changed, confirmPlan, dailyRemainingBudget, isDailyGainEntry } from './store';
 import { FieldEditor } from './FieldEditor';
 import { FieldInspector, analyzeFieldHeatmap, shortFlowerName } from './FieldInspector';
 import { Diagnostics, RegionSettings } from './PlanningTools';
 import { FormationPicker, formationCardOf } from './FormationPicker';
 import { HarvestBar } from './HarvestBar';
+import { summarizeProduction } from './production';
 import './planner.css';
 
 type View = 'actual' | 'plan' | 'diff';
@@ -44,19 +45,6 @@ const FLOWER_IDS_BY_LENGTH = flowers.map((f) => f.id).sort((a, b) => b.length - 
 export type PlannerProps = Props & {
   autoOpenHarvest?: boolean;
 };
-
-function isDailyGainEntry(entry: { id: string; date: string; text: string; delta: number }): boolean {
-  if (!Number.isFinite(entry.delta) || entry.delta <= 0) return false;
-  const id = entry.id.trim();
-  const text = entry.text.trim();
-  if (id.startsWith('harvest-') || id.startsWith('确认-')) return false;
-  if (/^(pf1|pf2|pf|import|share|calibrate)[-_]/i.test(id)) return false;
-  if (/导入|分区计划|恢复|初始化|快照|方案|搬运|分享码|基线|校准|盘点|PF[12]|库存基线|初始库存/.test(text)) {
-    return false;
-  }
-  if (id.startsWith('daily:')) return true;
-  return /新增|新购|花苞|收获|获得|入库/.test(text);
-}
 
 function flowerIdsInText(text: string): string[] {
   let rest = text;
@@ -196,6 +184,7 @@ export function Planner(props: PlannerProps) {
   const [formationOpen, setFormationOpen] = useState(false);
   const [doneFields, setDoneFields] = useState<Set<string>>(() => new Set());
   const [isoOpen, setIsoOpen] = useState(false);
+  const [prodOpen, setProdOpen] = useState(false);
   const [focusedFieldId, setFocusedFieldId] = useState<string | null>(() => {
     if (g.fields.length === 1 && g.fields[0] && g.fields[0].w <= 24 && g.fields[0].h <= 24) {
       return g.fields[0].id;
@@ -210,6 +199,10 @@ export function Planner(props: PlannerProps) {
   const actualReport = useMemo(() => inspectGarden(g), [g]);
   const planReports = useMemo(() => plans.map((p) => inspectGarden(g, p)), [g, plans]);
   const albumSet = useMemo(() => new Set(g.album), [g.album]);
+  const prodSummary = useMemo(
+    () => summarizeProduction(g, plan ? plan.layout : g.layout),
+    [g, plan],
+  );
 
   const todayNewRareIds = useMemo(() => {
     const todayText = today();
@@ -941,7 +934,7 @@ export function Planner(props: PlannerProps) {
                         </h2>
                         <span className="pfwt-tag-amber">{terminalTotal} 株</span>
                       </div>
-                      <p className="pfwt-shelf-note">已达杂交终点，不占繁育田，推荐摆去景观区或留背包。</p>
+                      <p className="pfwt-shelf-note">已达杂交终点，未占用繁育位，剩余花株可摆景观区或留背包。</p>
                       <ul className="pfwt-shelf-list">
                         {terminalShelf.map((item) => {
                           const q = quality(item.id);
@@ -957,6 +950,57 @@ export function Planner(props: PlannerProps) {
                       </ul>
                     </section>
                   )}
+
+                  <section className="pfwt-box">
+                    <button
+                      type="button"
+                      className="pfwt-fold-head"
+                      aria-expanded={prodOpen}
+                      onClick={() => setProdOpen((v) => !v)}
+                    >
+                      <span>染色日产与空间详情（普通花日产 {prodSummary.ordinaryDailyYield} 朵）</span>
+                      <ChevronDown size={15} className={prodOpen ? 'is-open' : undefined} />
+                    </button>
+                    {prodOpen && (
+                      <div className="pfwt-fold-body">
+                        <div className="pfwt-mini-stats">
+                          <div>
+                            <span>普通花日产</span>
+                            <b>{prodSummary.ordinaryDailyYield} 朵</b>
+                          </div>
+                          <div>
+                            <span>非繁育补种</span>
+                            <b>{prodSummary.productionAddedCount} 株</b>
+                          </div>
+                          <div>
+                            <span>剩余安全位</span>
+                            <b>{prodSummary.safeEmptyRemaining} 格</b>
+                          </div>
+                        </div>
+                        <div className="pfwt-farm-brief">
+                          有效繁育 <b>{prodSummary.breedingGroups}</b> 组 · 待开花{' '}
+                          <b>{prodSummary.pendingGroups}</b> 组 · 非繁育普通成熟{' '}
+                          <b>{prodSummary.productionOrdinaryMature}</b> 株 · 高级成熟{' '}
+                          <b>{prodSummary.productionAdvancedMature}</b> 株 · 花苞{' '}
+                          <b>{prodSummary.productionBuds}</b> 株
+                        </div>
+                        {prodSummary.ordinaryByFlower.length > 0 && (
+                          <ul className="pfwt-shelf-list">
+                            {prodSummary.ordinaryByFlower.map((row) => (
+                              <li key={row.id}>
+                                <Bloom id={row.id} size={18} />
+                                <strong>{row.id}</strong>
+                                <span className="pfwt-q is-muted">
+                                  {row.breedingMature > 0 ? `含亲本 ${row.breedingMature}` : row.species}
+                                </span>
+                                <b>{row.matureTotal} 朵/日</b>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
+                  </section>
 
                   {(isolatedEntries.length > 0 || stockExcluded.length > 0) && (
                     <section className="pfwt-box">
@@ -1000,7 +1044,7 @@ export function Planner(props: PlannerProps) {
                                   <Bloom id={item.id} size={18} />
                                   <strong>{item.id}</strong>
                                   <span className="pfwt-q is-muted">
-                                    {item.reason === 'capacity' ? '留库' : '落单'}
+                                    {item.reason === 'capacity' ? '方案未安排' : '无法配对'}
                                   </span>
                                   <b>×{item.qty}</b>
                                 </li>

@@ -1,5 +1,5 @@
 import { flowers } from './data';
-import type { Field, Formation, Garden, Policy } from './model';
+import type { Field, Formation, Garden, Group, Layout, Policy } from './model';
 
 const SPECIES_BY_ID = new Map(flowers.map((f) => [f.id, f.species] as const));
 const KNOWN_SPECIES = [...new Set(flowers.map((f) => f.species))].sort((a, b) => b.length - a.length);
@@ -296,4 +296,204 @@ export function fieldZoneSpecies(code: string): string[] {
   if (code === 'R2') return ['月季', '向日葵', '帝王花', '朱顶红'];
   if (code === 'R3') return ['小丽花', '风铃草', '紫罗兰', '美人蕉', '大花马齿苋'];
   return DEFAULT_SPECIES_BY_CODE[code] ?? [];
+}
+
+/** 连续单品种分区（局部 0 基列区间，含首尾）。 */
+export type SpeciesZone = {
+  species: string;
+  startCol: number;
+  endCol: number;
+};
+
+export type FieldPartitionCheck =
+  | {
+      ok: true;
+      speciesCount: number;
+      zones: SpeciesZone[];
+      /** 相邻不同品种分区之间贯穿整田高度的 >=2 列完整空地隔离列（局部 0 基）。 */
+      isolationCols: Set<number>;
+    }
+  | {
+      ok: false;
+      badCoord: string;
+      speciesA: string;
+      speciesB: string;
+      message: string;
+    };
+
+/**
+ * 该田是否允许「不同品种左右连续分区混种（两列完整空地隔离）」。
+ * 仅对系统默认单品种的普通繁育田开放：
+ * - 严格保护用户主动设置的 `field.policy.mix === false`；
+ * - 严格保护锁定田、储备/育苗田、显式 `allowed`/`purposeLocked` 专用田；
+ * - 有效宽度不足 4 列（至少 1 列 + 2 列隔离 + 1 列）时保持单品种。
+ */
+export function allowsPartitionedMix(f: Field, p: Policy): boolean {
+  if (f.locked) return false;
+  if (p.role !== 'breed' || p.template === 'storage') return false;
+  if (p.mix) return false;
+  if (f.policy !== undefined && f.policy.mix === false) return false;
+  if (hasExplicitSpeciesScope(f, p)) return false;
+  const usableW = p.gap > 0 ? f.w - 1 : f.w;
+  return usableW >= 4;
+}
+
+function parseCoordSimple(key: string): { x: number; y: number } | null {
+  const c = key.indexOf(',');
+  if (c <= 0 || c === key.length - 1 || key.indexOf(',', c + 1) >= 0) return null;
+  const x = Number(key.slice(0, c));
+  const y = Number(key.slice(c + 1));
+  if (!Number.isSafeInteger(x) || !Number.isSafeInteger(y)) return null;
+  return { x, y };
+}
+
+/**
+ * 校验单块花田的分区混种规则：
+ * 1. 同一列最多只允许一个品种（禁止交错、棋盘式混种或仅按行分隔）；
+ * 2. 不同品种必须各自形成连续的左右列分区（禁止 A-B-A 碎片）；
+ * 3. 相邻不同品种分区之间必须保留至少 2 列贯穿整田高度的完整空地；
+ * 4. 若提供 groups，繁育组必要生花位也视为归属亲本品种，禁止落入两列隔离带或异种列。
+ */
+export function validateFieldPartitionedMix(
+  f: Field,
+  layout: Layout,
+  groups?: readonly Group[],
+): FieldPartitionCheck {
+  if (f.w <= 0 || f.h <= 0) {
+    return { ok: true, speciesCount: 0, zones: [], isolationCols: new Set<number>() };
+  }
+  const colSpecies = new Array<string | null>(f.w).fill(null);
+  const colCoord = new Array<string>(f.w).fill('');
+
+  const markCell = (lx: number, ly: number, sp: string, coord: string): FieldPartitionCheck | null => {
+    if (lx < 0 || lx >= f.w || ly < 0 || ly >= f.h || !sp) return null;
+    const prev = colSpecies[lx];
+    if (prev !== null && prev !== sp) {
+      return {
+        ok: false,
+        badCoord: coord,
+        speciesA: prev,
+        speciesB: sp,
+        message: `${f.name} 分区混种要求同一列仅种单一品种（${prev} / ${sp}，${coord}）`,
+      };
+    }
+    colSpecies[lx] = sp;
+    if (!colCoord[lx]) colCoord[lx] = coord;
+    return null;
+  };
+
+  for (let ly = 0; ly < f.h; ly += 1) {
+    for (let lx = 0; lx < f.w; lx += 1) {
+      const k = `${f.x + lx},${f.y + ly}`;
+      const pl = layout[k];
+      if (!pl) continue;
+      const err = markCell(lx, ly, speciesOfFlower(pl.id), k);
+      if (err) return err;
+    }
+  }
+
+  if (groups && groups.length > 0) {
+    for (const grp of groups) {
+      const pa = layout[grp.a];
+      const pb = layout[grp.b];
+      const sp = pa ? speciesOfFlower(pa.id) : pb ? speciesOfFlower(pb.id) : '';
+      if (!sp) continue;
+      const spt = parseCoordSimple(grp.space);
+      if (!spt) continue;
+      if (spt.x >= f.x && spt.x < f.x + f.w && spt.y >= f.y && spt.y < f.y + f.h) {
+        const err = markCell(spt.x - f.x, spt.y - f.y, sp, grp.space);
+        if (err) return err;
+      }
+    }
+  }
+
+  const zones: SpeciesZone[] = [];
+  const seen = new Set<string>();
+  for (let lx = 0; lx < f.w; lx += 1) {
+    const sp = colSpecies[lx];
+    if (sp === null) continue;
+    const last = zones[zones.length - 1];
+    if (last && last.species === sp) {
+      last.endCol = lx;
+      continue;
+    }
+    if (seen.has(sp)) {
+      return {
+        ok: false,
+        badCoord: colCoord[lx] || `${f.x + lx},${f.y}`,
+        speciesA: last?.species ?? sp,
+        speciesB: sp,
+        message: `${f.name} 分区混种不允许品种 ${sp} 跨区打散（需连续分区）`,
+      };
+    }
+    seen.add(sp);
+    zones.push({ species: sp, startCol: lx, endCol: lx });
+  }
+
+  const isolationCols = new Set<number>();
+  for (let i = 1; i < zones.length; i += 1) {
+    const prev = zones[i - 1]!;
+    const cur = zones[i]!;
+    const gap = cur.startCol - prev.endCol - 1;
+    if (gap < 2) {
+      return {
+        ok: false,
+        badCoord: colCoord[cur.startCol] || `${f.x + cur.startCol},${f.y}`,
+        speciesA: prev.species,
+        speciesB: cur.species,
+        message: `${f.name} 分区混种不同品种间必须保留至少两列完整空地（${prev.species} / ${cur.species}）`,
+      };
+    }
+    for (let c = prev.endCol + 1; c < cur.startCol; c += 1) {
+      isolationCols.add(c);
+    }
+  }
+
+  return {
+    ok: true,
+    speciesCount: zones.length,
+    zones,
+    isolationCols,
+  };
+}
+
+/** 快速判断某品种在允许分区混种的田块里能否占用局部列 `targetLx`（用于增量添加/生花位检查）。 */
+export function partitionColumnAllowsSpecies(
+  f: Field,
+  layout: Layout,
+  targetLx: number,
+  species: string,
+  groups?: readonly Group[],
+): boolean {
+  if (targetLx < 0 || targetLx >= f.w || !species) return false;
+  const check = validateFieldPartitionedMix(f, layout, groups);
+  if (!check.ok) {
+    // 已有自然生长异常污染隔离带时，仅允许在不靠近异种（距离>=3）的同列或空闲列操作。
+    for (let ly = 0; ly < f.h; ly += 1) {
+      for (let lx = 0; lx < f.w; lx += 1) {
+        const pl = layout[`${f.x + lx},${f.y + ly}`];
+        if (!pl) continue;
+        const otherSp = speciesOfFlower(pl.id);
+        if (otherSp && otherSp !== species && Math.abs(lx - targetLx) <= 2) return false;
+      }
+    }
+    return true;
+  }
+  if (check.zones.length === 0) return true;
+  const mine = check.zones.find((z) => z.species === species);
+  for (const z of check.zones) {
+    if (z.species === species) continue;
+    // 与异种分区之间必须至少保留两列空地（列号差 >= 3）
+    if (targetLx >= z.startCol - 2 && targetLx <= z.endCol + 2) return false;
+  }
+  if (mine) {
+    // 若同品种已存在分区，不得跨越异种分区（避免 A-B-A）
+    const lo = Math.min(mine.startCol, targetLx);
+    const hi = Math.max(mine.endCol, targetLx);
+    for (const z of check.zones) {
+      if (z.species === species) continue;
+      if (z.startCol >= lo && z.endCol <= hi) return false;
+    }
+  }
+  return true;
 }

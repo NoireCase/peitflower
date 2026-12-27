@@ -1,5 +1,6 @@
 import { it, vi } from 'vitest';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import {
   parseSave,
@@ -21,7 +22,7 @@ import { flowers, today, quality } from '../src/data';
 import type { Garden, Group, Layout, Plan, Save, Stage, Step } from '../src/model';
 
 const ROOT = process.cwd();
-const OUT = resolve(ROOT, process.env.PEITFLOWER_SIM_OUT ?? '我的花田.local/验收-1218/deliver/花田规划-14天验收');
+const OUT = resolve(process.env.PEITFLOWER_SIM_OUT ?? resolve(tmpdir(), 'peitflower-acceptance', 'deliver', '花田规划-14天验收'));
 const INPUT = resolve(ROOT, process.env.PEITFLOWER_SIM_INPUT ?? 'tests/fixtures/real-initial-save.json');
 
 const ADDITIONS: Array<{ day: number; items: Array<[string, number]> }> = [

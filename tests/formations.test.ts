@@ -114,7 +114,7 @@ describe('多阵型自动规划核心契约', () => {
     expect(pOpt.summary?.triggerPairs).toBe(pDense.summary?.triggerPairs);
   });
 
-  it('终点紫/金花自动剥离到 excluded 不入繁育田，中间紫花正常参与繁育，锁定终点花保持原位', () => {
+  it('终点紫/金花不抢占繁育位，安全空地可补充利用且严格守恒，中间紫花正常参与繁育', () => {
     const f: Field = {
       id: 'f1',
       name: '混种大田',
@@ -135,7 +135,7 @@ describe('多阵型自动规划核心契约', () => {
       },
     };
     const g = makeGarden([f], 'optimal');
-    // 终点紫/金花（应剥离）
+    // 终点紫/金花（繁育完成后可利用剩余安全空地）
     putStock(g, '淡粉向日葵', 'plant', 3);
     putStock(g, '黑绒百合', 'plant', 2);
     putStock(g, '寒霜冰凌花', 'bud', 1);
@@ -152,21 +152,32 @@ describe('多阵型自动规划核心契约', () => {
 
     // 锁定格保持原位
     expect(plan.layout['12,8']).toEqual({ id: '淡粉向日葵', stage: 'plant' });
-    // 未锁定格内不得出现终点紫/金花
-    for (const [k, pl] of Object.entries(plan.layout)) {
-      if (k === '12,8') continue;
-      expect(isTerminalFlower(pl.id)).toBe(false);
-    }
-    // excluded 必须正确记录三类终产物
-    const termEx = (plan.excluded ?? []).filter((e) => e.reason === 'terminal');
-    expect(termEx.find((e) => e.id === '淡粉向日葵' && e.stage === 'plant')?.qty).toBe(3);
-    expect(termEx.find((e) => e.id === '黑绒百合' && e.stage === 'plant')?.qty).toBe(2);
-    expect(termEx.find((e) => e.id === '寒霜冰凌花' && e.stage === 'bud')?.qty).toBe(1);
     // 中间紫花已正常下地参与繁育
     const plantedIds = Object.values(plan.layout).map((p) => p.id);
     expect(plantedIds.filter((id) => id === '紫霞百合').length).toBe(2);
     expect(plantedIds).toContain('浅蓝冰凌花');
     expect(plantedIds).toContain('白冰凌花');
+    // 终点花不抢占繁育组或破坏其生花位
+    const groupSpaces = new Set(plan.groups.map((grp) => grp.space));
+    for (const sp of groupSpaces) expect(plan.layout[sp]).toBeUndefined();
+    for (const grp of plan.groups) {
+      expect(isTerminalFlower(plan.layout[grp.a]?.id ?? '')).toBe(false);
+      expect(isTerminalFlower(plan.layout[grp.b]?.id ?? '')).toBe(false);
+    }
+    // 严格守恒：已种植（扣除锁定）+ excluded = 背包总数
+    for (const [id, stage, total] of [
+      ['淡粉向日葵', 'plant', 3],
+      ['黑绒百合', 'plant', 2],
+      ['寒霜冰凌花', 'bud', 1],
+    ] as const) {
+      const placed = Object.entries(plan.layout).filter(
+        ([k, pl]) => k !== '12,8' && pl.id === id && pl.stage === stage,
+      ).length;
+      const exQty = (plan.excluded ?? [])
+        .filter((e) => e.id === id && e.stage === stage)
+        .reduce((sum, e) => sum + e.qty, 0);
+      expect(placed + exQty).toBe(total);
+    }
   });
 
   it('空间不足时优先保未解锁最高产物序列（向日葵优先保淡粉序列）', () => {
@@ -188,39 +199,41 @@ describe('多阵型自动规划核心契约', () => {
     expect(ids).toContain('奶黄向日葵');
   });
 
-  it('无配对落单花留库不空铺进繁育田；异色悬殊库存不铺出 0 判定单色花；纯函数 placeIsolatedInSubGrid 保持可用', () => {
+  it('未配对普通花可在安全空位补种且不破坏或虚增繁育组；纯函数 placeIsolatedInSubGrid 保持可用', () => {
     const f: Field = { id: 'f1', name: '宽田', x: 1, y: 1, w: 12, h: 7, locked: false };
     const g = makeGarden([f], 'rows');
     putStock(g, '红向日葵', 'plant', 2);
     putStock(g, '黄向日葵', 'plant', 2);
-    putStock(g, '绿向日葵', 'plant', 1); // 落单
+    putStock(g, '绿向日葵', 'plant', 1); // 未配对普通花
 
     const plan = planGarden(g, 'initial')[0]!;
     expect(() => applyPlan(g, plan)).not.toThrow();
-    expect(Object.keys(plan.layout).length).toBe(4);
-    expect((plan.isolatedCoords ?? []).length).toBe(0);
-    expect(Object.values(plan.layout).some((pl) => pl.id === '绿向日葵')).toBe(false);
-    expect(plan.excluded?.find((e) => e.id === '绿向日葵' && e.reason === 'unpaired')?.qty).toBe(1);
+    expect(plan.groups.length).toBe(2);
+    expect(Object.keys(plan.layout).length).toBe(5);
+    for (const k of Object.keys(plan.layout)) {
+      const wy = Number(k.split(',')[1]);
+      expect((wy - f.y) % 2).toBe(0);
+    }
+    const greenPlaced = Object.values(plan.layout).filter((pl) => pl.id === '绿向日葵').length;
+    const greenEx = (plan.excluded ?? []).filter((e) => e.id === '绿向日葵').reduce((s, e) => s + e.qty, 0);
+    expect(greenPlaced + greenEx).toBe(1);
 
-    // 异色悬殊库存（白冰凌花无自交配方，20 白 + 2 红）不得铺出八邻域无红冰凌花的孤立白冰凌花
+    // 异色悬殊库存（20 白 + 2 红）：繁育组保持完整，多余普通白冰凌花可利用安全 checker 空位且不虚增/破坏繁育组
     const iceField: Field = { id: 'f-ice', name: '冰田', x: 1, y: 1, w: 17, h: 4, locked: false };
     const gIce = makeGarden([iceField], 'checker');
     putStock(gIce, '白冰凌花', 'plant', 20);
     putStock(gIce, '红冰凌花', 'plant', 2);
     const pIce = planGarden(gIce, 'initial')[0]!;
     expect(() => applyPlan(gIce, pIce)).not.toThrow();
+    expect(pIce.groups.length).toBe(2);
     for (const [k, pl] of Object.entries(pIce.layout)) {
-      if (pl.id !== '白冰凌花') continue;
       const [wx, wy] = k.split(',').map(Number) as [number, number];
-      let hasRedNeighbor = false;
-      for (let dy = -1; dy <= 1; dy += 1) {
-        for (let dx = -1; dx <= 1; dx += 1) {
-          if (dx === 0 && dy === 0) continue;
-          if (pIce.layout[`${wx + dx},${wy + dy}`]?.id === '红冰凌花') hasRedNeighbor = true;
-        }
-      }
-      expect(hasRedNeighbor).toBe(true);
+      expect((wx - iceField.x + (wy - iceField.y)) % 2).toBe(0);
+      void pl;
     }
+    const icePlaced = Object.keys(pIce.layout).length;
+    const iceEx = (pIce.excluded ?? []).reduce((s, e) => s + e.qty, 0);
+    expect(icePlaced + iceEx).toBe(22);
 
     // placeIsolatedInSubGrid 纯函数契约回归
     const subGrid = { x: 1, y: 1, w: 6, h: 4, blocked: new Array<boolean>(24).fill(false), openGrass: false };

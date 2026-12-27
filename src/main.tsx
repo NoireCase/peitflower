@@ -169,14 +169,14 @@ export function App() {
   }, []);
 
   const persist = useCallback(
-    (next: Save, options?: { announce?: boolean }): Promise<boolean> => {
+    (next: Save, options?: { announce?: boolean; beforeWizard?: Save }): Promise<boolean> => {
       if (!loadedRef.current) return Promise.resolve(false);
       const seq = ++saveSeqRef.current;
       if (mountedRef.current) setSaveState('saving');
       const run = saveChainRef.current.then(async (): Promise<boolean> => {
         let failure: unknown = null;
         try {
-          await save(next);
+          await save(next, options?.beforeWizard);
         } catch (error) {
           failure = error;
         }
@@ -306,7 +306,7 @@ export function App() {
   }, [notify, update]);
 
   const generate = useCallback(
-    (next: Save, requestedPhase?: Phase) => {
+    (next: Save, requestedPhase?: Phase, wizard?: 'plan' | 'empty' | 'import') => {
       if (!loadedRef.current) {
         notify('数据尚未加载完成，请稍候');
         return;
@@ -317,20 +317,23 @@ export function App() {
       }
 
       const phase: Phase = requestedPhase ?? recommendedPhase(next.garden);
+      const previous = sRef.current;
+      const original = wizard && previous?.ready ? previous : undefined;
       let prepared = next;
-      if (phase === 'initial') {
+      if (phase === 'initial' && wizard !== 'import') {
         try {
-          prepared = { ...backupInitial(next), garden: next.garden };
+          prepared = { ...backupInitial(next, original), garden: next.garden };
         } catch (error) {
           notify(`备份失败：${errorMessage(error)}`);
           return;
         }
       }
 
-      const previous = sRef.current;
-      sRef.current = prepared;
-      setS(prepared);
-      const saved = persist(prepared);
+      if (!wizard) {
+        sRef.current = prepared;
+        setS(prepared);
+      }
+      const saved = persist(prepared, { beforeWizard: original });
 
       const launch = (target: Save): void => {
         const worker = ensureWorker();
@@ -377,6 +380,18 @@ export function App() {
           setBusy(false);
           notify('备份保存失败，已取消重排');
           return;
+        }
+        if (wizard) {
+          sRef.current = prepared;
+          setS(prepared);
+          setWizardOpen(false);
+          if (wizard !== 'plan') {
+            busyRef.current = false;
+            setBusy(false);
+            setPage('home');
+            notify(wizard === 'import' ? '已导入存档备份' : '开园完成');
+            return;
+          }
         }
         const current = sRef.current;
         if (!current || gardenKey(current.garden) !== gardenKey(prepared.garden)) {
@@ -479,6 +494,7 @@ export function App() {
       <>
         <OnboardingWizard
           {...pageProps}
+          onFinish={(next, action) => generate(next, 'initial', action)}
           onClose={s.ready ? () => setWizardOpen(false) : undefined}
         />
         {toastNode}

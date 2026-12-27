@@ -51,16 +51,6 @@ const DIAG_DIRS: ReadonlyArray<readonly [number, number]> = [
 const ALL_DIRS: ReadonlyArray<readonly [number, number]> = [...ORTH_DIRS, ...DIAG_DIRS];
 const FLOWER_MAP = new Map(flowers.map((f) => [f.id, f] as const));
 
-function columnLabel(col: number): string {
-  let n = col;
-  let out = '';
-  do {
-    out = String.fromCharCode(65 + (n % 26)) + out;
-    n = Math.floor(n / 26) - 1;
-  } while (n >= 0);
-  return out;
-}
-
 /** 简称花名（如 炽橙向日葵 -> 炽橙，白百合 -> 白）。 */
 export function shortFlowerName(id: string): string {
   const f = FLOWER_MAP.get(id);
@@ -374,7 +364,7 @@ export function FieldInspector({
             <span />
             {Array.from({ length: gridCols }, (_, x) => (
               <span key={`col-${x}`} className="pffi-axis">
-                {showHalo && (x === 0 || x === gridCols - 1) ? '' : columnLabel(x - Number(showHalo))}
+                {showHalo && (x === 0 || x === gridCols - 1) ? '' : x - Number(showHalo) + 1}
               </span>
             ))}
 
@@ -415,7 +405,7 @@ export function FieldInspector({
                           key={info.key}
                           type="button"
                           className={`pffi-tile is-empty${info.spawnSlot ? ' is-spawn' : ''}${selected ? ' is-selected' : ''}`}
-                          title={`${columnLabel(c)}${r + 1} · ${info.spawnSlot ? '可出苗空位' : '普通空位'}`}
+                          title={`第${c + 1}列第${r + 1}行 · ${info.spawnSlot ? '可出苗空位' : '普通空位'}`}
                           onClick={() => onSelectCell?.(info.key)}
                         >
                           {!compact && <span>{info.spawnSlot ? '出苗位' : '空位'}</span>}
@@ -435,7 +425,7 @@ export function FieldInspector({
                         type="button"
                         className={`pffi-tile is-plant${info.blocked ? ' is-blocked' : ''}${selected ? ' is-selected' : ''}`}
                         style={bgStyle}
-                        title={`${columnLabel(c)}${r + 1} · ${info.plant.id}（${stages[info.plant.stage]}） · 判定 ×${checks}`}
+                        title={`第${c + 1}列第${r + 1}行 · ${info.plant.id}（${stages[info.plant.stage]}） · 判定 ×${checks}`}
                         onClick={() => onSelectCell?.(info.key)}
                       >
                         {isBud && <em className="pffi-bud-badge">苞</em>}

@@ -6,16 +6,21 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5186 --strictPort",
-    "test": "vitest run",
+    "test": "vitest run tests",
+    "test:acceptance": "vitest run scripts/simulate14.test.ts scripts/special-acceptance.test.ts",
     "typecheck": "tsc --noEmit",
-    "build": "npm run typecheck && vite build --base ./"
+    "build": "npm run typecheck && vite build --base ./",
+    "desktop:dev": "tauri dev",
+    "desktop:build": "tauri build"
   },
   "dependencies": {
+    "@tauri-apps/api": "2.13.0",
     "lucide-react": "1.8.0",
     "react": "18.3.1",
     "react-dom": "18.3.1"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "2.13.1",
     "@types/react": "18.3.33",
     "@types/react-dom": "18.3.7",
     "typescript": "6.0.3",

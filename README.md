@@ -20,7 +20,7 @@
 
 在线版直接打开 <https://noirecase.github.io/peitflower/>。
 
-本地开发与测试需要 Node.js 22.12+ 或 26（GitHub Actions 部署使用 Node 20 执行构建）：
+本地开发与测试需要 Node.js 22.12+、24 或 26（GitHub Actions 使用 Node 24 执行测试与构建）：
 
 ```bash
 npm ci
@@ -30,10 +30,25 @@ npm run dev
 打开 <http://127.0.0.1:5186/>。其他命令：
 
 ```bash
-npm test          # 单元测试
-npm run typecheck # TypeScript 严格类型检查
-npm run build     # 生产构建
+npm test                # 纯单元测试（tests/，也是 CI 门禁）
+npm run test:acceptance # 重型真实存档验收（scripts/，产物默认写入系统临时目录）
+npm run typecheck       # TypeScript 严格类型检查
+npm run build           # 生产构建
 ```
+
+## Windows 桌面客户端
+
+仓库已加入 Tauri 2 桌面壳（`src-tauri/`），网页版继续保留。桌面端现有本地记录、规划、历史，以及「背包 → 识图读取」的**模式一（手动翻页 + 全局快捷键识别当前页）**；自动翻页与自动摆阵尚未实现。
+
+- 识图使用方式：首次打开桌面端时，新手向导第 1 步「盘点花朵」默认进入「识图读取」；之后可在「背包 → 识图读取」使用。游戏设为简体中文、16:9 或 16:10 窗口/无边框窗口，在游戏中依次打开 `星球建设 → 植物 → 花`；多页库存先翻到最左页（花朵较少时没有滚动条，直接识别一次即可）→ 客户端点击「开始采集」（默认 `Ctrl+Alt+H`，可点击输入框后按新组合键修改）→ 切回游戏，每页按一次快捷键，手动向右翻一页再按 → 单页一次完成，或多页到最右页自动停用快捷键 → 回客户端核对差异，背包页点「写入库存」，向导点「下一步」加入草稿。只更新可靠读到的花苞/花株，种子、花苗、未读清与未出现花色保持原值；不在 PF 图鉴内的矮牵牛花色会被忽略。
+- 抓帧使用 Windows Graphics Capture（按游戏窗口句柄捕获，不依赖主屏坐标），可处理多显示器/分屏、副屏、4K 与 125%–175% 等 DPI 缩放；窗口带标题栏时会自动裁掉非客户区。每次按键自动核对两帧。请将鼠标移出花卡，等翻页停止后识别。WGC 失败或切换窗口时会提示重试，不抓取桌面。
+- 新手向导第 2 步的农田地图与地块检查器统一用数字列号/行号（如「第 3 列第 4 行」）；规范模板含「超大 24 块大田」（左侧 8 块 17×4、右侧 16 块 20×2，共 1184 格）。手绘支持 16×16、28×20、48×50 三档画布，48×50 可覆盖 24 块大田或按实际位置自行绘制。向导内手填、粘贴、分享码和识图统一使用草稿，切换页签或步骤自动采用完成的识图结果，手动修改过的同色同阶段优先。确认开园后才保存。重新开园时历史保留原花园，设置 → 存档与备份 → 重新开园备份可导出最近一次操作前的完整 JSON。
+- 识图工作进程在 `src-tauri/recognizer/`：全是本地计算，只抓取前台的《星布谷地》窗口，不落盘、不上传截图；仅在 Windows 桌面客户端可用，网页版不会抓屏或注册快捷键。
+- 本机生成物位于 `release/`（不纳入版本控制）：`Peitflower_0.1.0_x64-setup.exe`（当前用户安装）和 `Peitflower_0.1.0_x64-portable.zip`（解压后运行其中的 `Peitflower.exe`），校验值见 `release/SHA256SUMS.txt`。
+- 重新打包：本机便携工具链在仓库同级的 `_tools/`，运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-desktop.ps1`，会构建并更新 `release/` 下的安装包、绿色包和校验文件（绿色包包含 `recognizer/` 运行时）。
+- 前端与桌面壳一起调试可用 `npm run desktop:dev`；它需要 Node、Rust 工具链、Windows 10/11 x64 与 WebView2 Runtime（本机已安装）。
+- 客户端 WebView 的本地存储与浏览器网页版的 IndexedDB 不共享；如需沿用网页版已有记录，请先在网页版设置页导出 JSON，再导入客户端。
+- 桌面端验证：`node_modules` 安装后运行现有 `npm test`；识别器离线回归用 `src-tauri/recognizer/runtime/python/python.exe src-tauri/recognizer/test_recognizer.py`。
 
 ## 5 步上手
 

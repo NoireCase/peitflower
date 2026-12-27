@@ -11,6 +11,7 @@ import {
   Minus,
   Paintbrush,
   Plus,
+  ScanSearch,
   Search,
   Sparkles,
   Square,
@@ -23,14 +24,39 @@ import { changed, parseSave, parseText } from './store';
 import type { BoundaryMode, Field, Formation, Garden, Save, Stock, Tile } from './model';
 import { FormationPicker, formationCardOf } from './FormationPicker';
 import { SharePanel } from './SharePanel';
+import { FlowerScanPanel, type FlowerScanPanelController } from './FlowerScanPanel';
 import { Bloom, type Props } from './ui';
 import './onboarding.css';
 
-export type PresetKind = 'typical11' | '3x3' | '4x4' | '5x5' | 'custom';
+export type PresetKind = 'typical11' | 'big24' | '3x3' | '4x4' | '5x5' | 'custom';
 
 type Bounds = { minX: number; minY: number; maxX: number; maxY: number };
 
 const SPECIES_LIST: string[] = Array.from(new Set(flowers.map((f) => f.species)));
+
+type CanvasPreset = '16x16' | '28x20' | '48x50';
+const CANVAS_DIMS: Record<CanvasPreset, [number, number]> = {
+  '16x16': [16, 16],
+  '28x20': [28, 20],
+  '48x50': [48, 50],
+};
+const CANVAS_PRESETS: ReadonlyArray<{ key: CanvasPreset; label: string }> = [
+  { key: '16x16', label: '16×16' },
+  { key: '28x20', label: '28×20' },
+  { key: '48x50', label: '48×50 超大' },
+];
+
+function fitCanvasPreset(fields: Field[]): CanvasPreset {
+  let maxX = 0;
+  let maxY = 0;
+  for (const field of fields) {
+    maxX = Math.max(maxX, field.x + field.w - 1);
+    maxY = Math.max(maxY, field.y + field.h - 1);
+  }
+  if (maxX <= 16 && maxY <= 16) return '16x16';
+  if (maxX <= 28 && maxY <= 20) return '28x20';
+  return '48x50';
+}
 
 function clampDim(value: number | undefined, fallback: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
@@ -45,6 +71,31 @@ export function makePresetGardenFields(
   options?: { w?: number; h?: number; boundary?: BoundaryMode },
 ): { fields: Field[]; tiles: Record<string, Tile> } {
   const boundary: BoundaryMode = options?.boundary ?? 'closed';
+  if (preset === 'big24') {
+    // 24 块超大农田：左列 8 条 17×4（上下隔 1 行），右列 16 条 20×2（上下隔 1 行），
+    // 两列之间留 3 列道路。坐标范围 x=1..40、y=1..47。
+    const left: Field[] = Array.from({ length: 8 }, (_, i) => ({
+      id: `big-${i + 1}`,
+      name: `左侧大田·${i + 1}`,
+      x: 1,
+      y: 1 + i * 5,
+      w: 17,
+      h: 4,
+      locked: false,
+      boundary,
+    }));
+    const right: Field[] = Array.from({ length: 16 }, (_, i) => ({
+      id: `big-${9 + i}`,
+      name: `右侧大田·${i + 1}`,
+      x: 21,
+      y: 1 + i * 3,
+      w: 20,
+      h: 2,
+      locked: false,
+      boundary,
+    }));
+    return { fields: [...left, ...right], tiles: {} };
+  }
   if (preset === 'typical11') {
     const left: Field[] = Array.from({ length: 8 }, (_, i) => ({
       id: `pf2-${i + 1}`,
@@ -97,7 +148,7 @@ export function makePresetGardenFields(
     };
   }
 
-  const sizeMap: Record<Exclude<PresetKind, 'typical11' | 'custom'>, [number, number]> = {
+  const sizeMap: Record<Exclude<PresetKind, 'typical11' | 'big24' | 'custom'>, [number, number]> = {
     '3x3': [3, 3],
     '4x4': [4, 4],
     '5x5': [5, 5],
@@ -241,6 +292,20 @@ export function compilePaintedGridToFields(
   return { fields, tiles };
 }
 
+// 草稿包含田间植株，识图和分享码只替换对应背包数量。
+export function mergeWizardStock(draft: Stock, before: Stock, after: Stock): Stock {
+  const next = { ...draft };
+  for (const [id, row] of Object.entries(after)) {
+    for (const stage of Object.keys(stages) as Array<keyof typeof stages>) {
+      const delta = row[stage] - (before[id]?.[stage] ?? 0);
+      if (!delta) continue;
+      const current = next[id] ?? { plant: 0, bud: 0, seed: 0, seedling: 0 };
+      next[id] = { ...current, [stage]: Math.max(0, current[stage] + delta) };
+    }
+  }
+  return next;
+}
+
 function buildInitialDraft(garden: Garden): Record<string, { plant: number; bud: number; seed: number; seedling: number }> {
   const map: Record<string, { plant: number; bud: number; seed: number; seedling: number }> = {};
   const ensure = (id: string) => {
@@ -267,10 +332,12 @@ function buildInitialDraft(garden: Garden): Record<string, { plant: number; bud:
   return map;
 }
 
-function seedPaintedFromFields(fields: Field[], tiles: Record<string, Tile>): Set<string> {
+function seedPaintedFromFields(
+  fields: Field[], tiles: Record<string, Tile>, canvasWidth: number, canvasHeight: number,
+): Set<string> {
   const out = new Set<string>();
   for (const f of fields) {
-    if (f.x + f.w > 29 || f.y + f.h > 21) continue;
+    if (f.x < 1 || f.y < 1 || f.x + f.w - 1 > canvasWidth || f.y + f.h - 1 > canvasHeight) continue;
     for (let y = f.y; y < f.y + f.h; y += 1) {
       for (let x = f.x; x < f.x + f.w; x += 1) {
         const k = `${x},${y}`;
@@ -283,20 +350,27 @@ function seedPaintedFromFields(fields: Field[], tiles: Record<string, Tile>): Se
 
 export type OnboardingWizardProps = Props & {
   onClose?: () => void;
+  onFinish: (next: Save, action: 'plan' | 'empty' | 'import') => void;
 };
 
-export function OnboardingWizard({ s, update, go, notify, generate, busy, onClose }: OnboardingWizardProps) {
+export function OnboardingWizard({ s, notify, onFinish, busy, onClose }: OnboardingWizardProps) {
   const [step, setStep] = useState<1 | 2 | 3>(1);
 
-  // Step 1: 盘点全部花朵（三种录入方式互斥）
+  // Step 1: 盘点全部花朵（桌面端优先展示识图读取，网页端保留三种录入方式）
+  const scanDesktop = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
   const [draft, setDraft] = useState(() => buildInitialDraft(s.garden));
-  const [entryMode, setEntryMode] = useState<'manual' | 'paste' | 'share'>('manual');
+  const [draftSave, setDraftSave] = useState(s);
+  const edited = useRef(new Set<string>());
+  const [entryMode, setEntryMode] = useState<'manual' | 'paste' | 'share' | 'scan'>(() =>
+    scanDesktop ? 'scan' : 'manual',
+  );
   const [species, setSpecies] = useState<string>('全部');
   const [query, setQuery] = useState('');
   const [pasteText, setPasteText] = useState('');
+  const scanController = useRef<FlowerScanPanelController | null>(null);
 
   // Step 2: 农田版式（支持多块规范矩形田、手绘不规则农田、或保留分享码带入的农田）
-  const [mapMode, setMapMode] = useState<'preset' | 'draw' | 'imported'>('preset');
+  const [mapMode, setMapMode] = useState<'preset' | 'draw' | 'imported' | 'big'>('preset');
   const [importedMap, setImportedMap] = useState<{ fields: Field[]; tiles: Record<string, Tile> } | null>(null);
   const [rectList, setRectList] = useState<Array<{ id: string; w: number; h: number }>>([
     { id: 'r-1', w: 3, h: 3 },
@@ -306,12 +380,13 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
   const [boundary, setBoundary] = useState<BoundaryMode>(
     s.garden.fields[0]?.boundary ?? 'closed',
   );
-  const [canvasSize, setCanvasSize] = useState<'16x16' | '28x20'>('16x16');
+  const [canvasSize, setCanvasSize] = useState<CanvasPreset>(() => fitCanvasPreset(s.garden.fields));
   const [brush, setBrush] = useState<'rect' | 'paint' | 'erase'>('rect');
   const [rectAnchor, setRectAnchor] = useState<[number, number] | null>(null);
   const [rectHover, setRectHover] = useState<[number, number] | null>(null);
   const [painted, setPainted] = useState<Set<string>>(() => {
-    const existing = seedPaintedFromFields(s.garden.fields, s.garden.tiles);
+    const [initialWidth, initialHeight] = CANVAS_DIMS[fitCanvasPreset(s.garden.fields)];
+    const existing = seedPaintedFromFields(s.garden.fields, s.garden.tiles, initialWidth, initialHeight);
     if (existing.size > 0) return existing;
     const seed = new Set<string>();
     for (let y = 2; y <= 6; y += 1) {
@@ -359,6 +434,9 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
     if (mapMode === 'imported' && importedMap) {
       return importedMap;
     }
+    if (mapMode === 'big') {
+      return makePresetGardenFields('big24', { boundary });
+    }
     if (mapMode === 'preset') {
       if (rectList.length === 0) return { fields: [] as Field[], tiles: {} as Record<string, Tile> };
       const fields: Field[] = [];
@@ -382,6 +460,24 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
     }
     return compilePaintedGridToFields(painted, boundary);
   }, [mapMode, importedMap, rectList, painted, boundary]);
+
+  const changeCanvasSize = (size: CanvasPreset) => {
+    const [nextWidth, nextHeight] = CANVAS_DIMS[size];
+    const next = new Set<string>();
+    let removed = 0;
+    for (const key of painted) {
+      const parts = key.split(',');
+      const x = Number(parts[0]);
+      const y = Number(parts[1]);
+      if (x >= 1 && y >= 1 && x <= nextWidth && y <= nextHeight) next.add(key);
+      else removed += 1;
+    }
+    setPainted(next);
+    setCanvasSize(size);
+    setRectAnchor(null);
+    setRectHover(null);
+    if (removed > 0) notify(`已切换画布，范围外的 ${removed} 格已移除`);
+  };
 
   const addRectField = (w: number, h: number) => {
     setRectList((prev) => [
@@ -411,6 +507,7 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
 
   const setFlowerQty = (id: string, stage: 'plant' | 'bud', val: number) => {
     const qty = Math.max(0, Math.min(999, Math.floor(Number.isFinite(val) ? val : 0)));
+    edited.current.add(id + '|' + stage);
     setDraft((prev) => {
       const cur = prev[id] ?? { plant: 0, bud: 0, seed: 0, seedling: 0 };
       return { ...prev, [id]: { ...cur, [stage]: qty } };
@@ -426,6 +523,7 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
       notify('请先粘贴内容');
       return;
     }
+    for (const it of pastePreview.items) edited.current.add(it.id + '|' + it.stage);
     setDraft((prev) => {
       const next = { ...prev };
       for (const it of pastePreview.items) {
@@ -441,29 +539,29 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
     notify(`已合并 ${pastePreview.items.length} 条记录`);
   };
 
-  const handleNextFromPaste = () => {
-    if (pasteText.trim()) {
-      if (pastePreview.errors.length > 0) {
-        notify(pastePreview.errors[0] ?? '请修正文本格式');
-        return;
-      }
-      if (pastePreview.items.length > 0) {
-        setDraft((prev) => {
-          const next = { ...prev };
-          for (const it of pastePreview.items) {
-            const cur = next[it.id] ?? { plant: 0, bud: 0, seed: 0, seedling: 0 };
-            next[it.id] = {
-              ...cur,
-              [it.stage]: Math.max(0, cur[it.stage] + it.qty),
-            };
-          }
-          return next;
-        });
-        setPasteText('');
-        notify(`已合并 ${pastePreview.items.length} 条记录`);
-      }
+  const leaveEntry = () => {
+    if (step !== 1) return true;
+    if (entryMode === 'paste' && pasteText.trim()) {
+      applyPaste();
+      return !pastePreview.errors.length && pastePreview.items.length > 0;
     }
-    setStep(2);
+    if (entryMode !== 'scan') return true;
+    const outcome = scanController.current?.applyPending();
+    if (outcome === 'empty' || outcome === 'ready' || outcome === 'applied') return true;
+    if (outcome === 'incomplete') notify('请完成识图或先点“放弃本次”');
+    else if (outcome !== 'failed') notify('识别组件正在处理，请稍后再试');
+    return false;
+  };
+
+  const navigate = (target: 1 | 2 | 3 | typeof entryMode) => {
+    if (target === step || target === entryMode) return;
+    if (target === 3 && !compiledMap.fields.length) {
+      notify('请先设置农田版式');
+      return;
+    }
+    if (!leaveEntry()) return;
+    if (typeof target === 'number') setStep(target);
+    else setEntryMode(target);
   };
 
   const recordedRows = useMemo(() => {
@@ -486,15 +584,15 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
     try {
       const text = await file.text();
       const parsed = parseSave(text);
-      update(parsed);
-      notify('已导入存档备份');
-      if (onClose) onClose();
+      if (window.confirm('导入将替换整个存档并退出向导，当前草稿会丢弃。确认导入？')) {
+        onFinish(parsed, 'import');
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : '导入失败');
     }
   };
 
-  const [cw, ch] = canvasSize === '16x16' ? [16, 16] : [28, 20];
+  const [cw, ch] = CANVAS_DIMS[canvasSize];
 
   const paintCell = (x: number, y: number, mode: 'paint' | 'erase') => {
     const key = `${x},${y}`;
@@ -547,16 +645,6 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
     setRectHover(null);
   };
 
-  const colLetter = (col: number): string => {
-    let n = col;
-    let out = '';
-    do {
-      out = String.fromCharCode(65 + (n % 26)) + out;
-      n = Math.floor(n / 26) - 1;
-    } while (n >= 0);
-    return out;
-  };
-
   const handleFinish = () => {
     if (compiledMap.fields.length === 0) {
       notify('请先选择或涂抹至少 1 格农田');
@@ -565,7 +653,7 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
     }
 
     const nextStock: Stock = {};
-    const albumSet = new Set<string>(s.garden.album);
+    const albumSet = new Set<string>(draftSave.garden.album);
     for (const [id, row] of Object.entries(draft)) {
       const p = Math.max(0, Math.floor(row.plant));
       const b = Math.max(0, Math.floor(row.bud));
@@ -588,20 +676,12 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
     };
 
     const nextSave: Save = {
-      ...changed(s, nextGarden),
+      ...changed(draftSave, nextGarden),
       ready: true,
     };
 
-    if (stockTotals.movable > 0) {
-      notify(`开园完成！正在用「${formationCardOf(formation).name}」规划花田`);
-      if (onClose) onClose();
-      generate(nextSave, 'initial');
-    } else {
-      update(nextSave);
-      notify('开园完成！随时可以在顶部录入你的第一批花朵');
-      if (onClose) onClose();
-      go('home');
-    }
+    if (s.ready && !window.confirm('将按草稿重建花田并清除旧布局和锁定。系统会先备份当前存档，确认重新开园？')) return;
+    onFinish(nextSave, stockTotals.movable > 0 ? 'plan' : 'empty');
   };
 
   return (
@@ -637,13 +717,7 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
             <li key={it.n} className={step === it.n ? 'is-active' : step > it.n ? 'is-done' : undefined}>
               <button
                 type="button"
-                onClick={() => {
-                  if (it.n === 3 && compiledMap.fields.length === 0) {
-                    notify('请先设置农田版式');
-                    return;
-                  }
-                  setStep(it.n);
-                }}
+                onClick={() => navigate(it.n)}
               >
                 <span className="pfow-step-no">{step > it.n ? <Check size={12} /> : it.n}</span>
                 <span>{it.label}</span>
@@ -663,13 +737,14 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
           <button
             type="button"
             className="pfow-import-btn"
+            disabled={busy}
             onClick={() => importInputRef.current?.click()}
           >
             <Upload size={14} />
             导入存档
           </button>
           {onClose && (
-            <button type="button" className="pf-cocoa-close" aria-label="退出向导" onClick={onClose}>
+            <button type="button" className="pf-cocoa-close" aria-label="退出向导" disabled={busy} onClick={onClose}>
               <X size={18} strokeWidth={2.6} />
             </button>
           )}
@@ -682,15 +757,27 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
             <div className="pfow-card-head">
               <div>
                 <h1>盘点现有全部花朵（含田里已种）</h1>
-                <span className="pfow-scan-chip">任选一种方式录入即可 · 自动识图扫描将在桌面版提供</span>
+                <span className="pfow-scan-chip">任选一种方式录入即可 · 桌面客户端可直接用「识图读取」扫描库存</span>
               </div>
               <div className="pfow-mode-tabs" role="tablist" aria-label="录入方式">
+                {scanDesktop && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={entryMode === 'scan'}
+                    className={entryMode === 'scan' ? 'is-active' : undefined}
+                    onClick={() => navigate('scan')}
+                  >
+                    <ScanSearch size={14} />
+                    识图读取
+                  </button>
+                )}
                 <button
                   type="button"
                   role="tab"
                   aria-selected={entryMode === 'manual'}
                   className={entryMode === 'manual' ? 'is-active' : undefined}
-                  onClick={() => setEntryMode('manual')}
+                  onClick={() => navigate('manual')}
                 >
                   <ListChecks size={14} />
                   手动点选
@@ -700,7 +787,7 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
                   role="tab"
                   aria-selected={entryMode === 'paste'}
                   className={entryMode === 'paste' ? 'is-active' : undefined}
-                  onClick={() => setEntryMode('paste')}
+                  onClick={() => navigate('paste')}
                 >
                   <ClipboardPaste size={14} />
                   文本批量粘贴
@@ -710,13 +797,39 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
                   role="tab"
                   aria-selected={entryMode === 'share'}
                   className={entryMode === 'share' ? 'is-active' : undefined}
-                  onClick={() => setEntryMode('share')}
+                  onClick={() => navigate('share')}
                 >
                   <Sparkles size={14} />
                   分享码导入
                 </button>
               </div>
             </div>
+
+            {entryMode === 'scan' && (
+              <>
+                <FlowerScanPanel
+                  s={draftSave}
+                  protectedKeys={edited.current}
+                  update={(nextSave) => {
+                    setDraftSave(nextSave);
+                    setDraft((current) => mergeWizardStock(current, draftSave.garden.stock, nextSave.garden.stock));
+                  }}
+                  notify={notify}
+                  onClose={() => navigate('manual')}
+                  controllerRef={scanController}
+                />
+                <footer className="pfow-foot">
+                  <div className="pfow-foot-info">
+                    已录入 <strong>{stockTotals.kinds}</strong> 种 · 成熟花 <strong>{stockTotals.plant}</strong> 株 · 花苞{' '}
+                    <strong>{stockTotals.bud}</strong> 株
+                  </div>
+                  <button type="button" className="primary pfow-cta" onClick={() => navigate(2)}>
+                    下一步：选择农田
+                    <ArrowRight size={16} />
+                  </button>
+                </footer>
+              </>
+            )}
 
             {entryMode === 'manual' && (
               <>
@@ -830,7 +943,7 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
                     已录入 <strong>{stockTotals.kinds}</strong> 种 · 成熟花 <strong>{stockTotals.plant}</strong> 株 · 花苞{' '}
                     <strong>{stockTotals.bud}</strong> 株
                   </div>
-                  <button type="button" className="primary pfow-cta" onClick={() => setStep(2)}>
+                  <button type="button" className="primary pfow-cta" onClick={() => navigate(2)}>
                     下一步：选择农田
                     <ArrowRight size={16} />
                   </button>
@@ -863,6 +976,8 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
                         <button
                           type="button"
                           onClick={() => {
+                            edited.current.clear();
+                            setDraftSave((prev) => ({ ...prev, garden: { ...prev.garden, stock: {} } }));
                             setDraft({});
                             notify('已清空当前清单');
                           }}
@@ -934,7 +1049,7 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
                       </>
                     )}
                   </div>
-                  <button type="button" className="primary pfow-cta" onClick={handleNextFromPaste}>
+                  <button type="button" className="primary pfow-cta" onClick={() => navigate(2)}>
                     下一步：选择农田
                     <ArrowRight size={16} />
                   </button>
@@ -945,20 +1060,20 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
             {entryMode === 'share' && (
               <SharePanel
                 inline
-                s={s}
+                s={draftSave}
                 draftFields={compiledMap.fields}
                 update={(nextSave) => {
-                  update(nextSave);
-                  setDraft(buildInitialDraft(nextSave.garden));
+                  setDraftSave(nextSave);
+                  setDraft((current) => mergeWizardStock(current, draftSave.garden.stock, nextSave.garden.stock));
                   if (nextSave.garden.fields.length > 0) {
                     setImportedMap({ fields: nextSave.garden.fields, tiles: nextSave.garden.tiles });
                     setMapMode('imported');
                   }
                 }}
                 notify={notify}
-                onCancel={() => setStep(2)}
+                onCancel={() => navigate(2)}
                 cancelLabel="跳过，直接选农田"
-                onImported={() => setStep(2)}
+                onImported={() => navigate(2)}
               />
             )}
           </section>
@@ -981,7 +1096,7 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
                 )}
                 <button
                   type="button"
-                  className={mapMode === 'preset' ? 'is-active' : undefined}
+                  className={mapMode === 'preset' || mapMode === 'big' ? 'is-active' : undefined}
                   onClick={() => setMapMode('preset')}
                 >
                   <Grid2x2 size={14} />
@@ -1016,6 +1131,24 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
                   </div>
                 </div>
               </div>
+            ) : mapMode === 'big' ? (
+              <div className="pfow-norm-wrap">
+                <div className="pfow-paste-pane">
+                  <p className="pfow-paste-hint">
+                    已选择「超大 24 块大田」：左侧 8 块 17×4，右侧 16 块 20×2，共 {compiledMap.fields.length} 块、{netFieldCells} 格。
+                    每块田上下隔 1 行，左右两列之间留 3 列道路（坐标范围 1–40 列 × 1–47 行）。
+                    如位置与游戏不一致，可切到「手绘不规则农田」，使用 48×50 大画布自行调整。
+                  </p>
+                  <div className="pfow-chips-list">
+                    {compiledMap.fields.map((f) => (
+                      <span key={f.id} className="pfow-field-chip">
+                        <strong>{f.name}</strong>
+                        <small>{f.w}×{f.h}（{f.x},{f.y} 起）</small>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </div>
             ) : mapMode === 'preset' ? (
               <div className="pfow-norm-wrap">
                 <div className="pfow-preset-grid">
@@ -1040,6 +1173,17 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
                       </button>
                     );
                   })}
+                  <button
+                    type="button"
+                    className="pfow-preset-card"
+                    onClick={() => setMapMode('big')}
+                  >
+                    <div className="pfow-preset-top">
+                      <strong>超大 24 块大田</strong>
+                      <em>大田</em>
+                    </div>
+                    <span>左 8 块 17×4 · 右 16 块 20×2，共 1184 格</span>
+                  </button>
                   <div className="pfow-preset-card pfow-custom-card">
                     <div className="pfow-preset-top">
                       <strong>自定义矩形</strong>
@@ -1130,20 +1274,16 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
                     </button>
                   </div>
                   <div className="pfow-draw-actions">
-                    <button
-                      type="button"
-                      className={canvasSize === '16x16' ? 'is-active' : undefined}
-                      onClick={() => setCanvasSize('16x16')}
-                    >
-                      16×16
-                    </button>
-                    <button
-                      type="button"
-                      className={canvasSize === '28x20' ? 'is-active' : undefined}
-                      onClick={() => setCanvasSize('28x20')}
-                    >
-                      28×20
-                    </button>
+                    {CANVAS_PRESETS.map((preset) => (
+                      <button
+                        key={preset.key}
+                        type="button"
+                        className={canvasSize === preset.key ? 'is-active' : undefined}
+                        onClick={() => changeCanvasSize(preset.key)}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
                     <button
                       type="button"
                       onClick={() => {
@@ -1165,11 +1305,14 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
                 <div className="pfow-meadow-canvas">
                   <div
                     className="pfow-paint-grid"
-                    style={{ gridTemplateColumns: `22px repeat(${cw}, minmax(0, 1fr))` }}
+                    style={{
+                      gridTemplateColumns: `22px repeat(${cw}, minmax(0, 1fr))`,
+                      width: cw <= 16 ? 'min(100%, 420px)' : cw <= 28 ? 'min(100%, 620px)' : 'min(100%, 920px)',
+                    }}
                   >
                     <span />
                     {Array.from({ length: cw }, (_, rx) => (
-                      <span key={`cx-${rx}`} className="pfow-axis">{colLetter(rx)}</span>
+                      <span key={`cx-${rx}`} className="pfow-axis">{rx + 1}</span>
                     ))}
                     {Array.from({ length: ch }, (_, ry) => {
                       const y = ry + 1;
@@ -1193,7 +1336,7 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
                                 key={key}
                                 role="button"
                                 tabIndex={-1}
-                                aria-label={`${colLetter(rx)}${y}${active ? ' 已涂抹' : ''}`}
+                                aria-label={`第${x}列第${y}行${active ? ' 已涂抹' : ''}`}
                                 className={`pfow-paint-cell${active ? ' is-soil' : ''}${previewing ? ' is-preview' : ''}`}
                                 onPointerDown={(e) => handleCanvasDown(e, x, y)}
                                 onPointerEnter={() => handleCanvasEnter(x, y)}
@@ -1229,7 +1372,7 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
             </label>
 
             <footer className="pfow-foot">
-              <button type="button" className="pfow-back" onClick={() => setStep(1)}>
+              <button type="button" className="pfow-back" onClick={() => navigate(1)}>
                 <ArrowLeft size={15} />
                 上一步
               </button>
@@ -1240,7 +1383,7 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
                 type="button"
                 className="primary pfow-cta"
                 disabled={compiledMap.fields.length === 0}
-                onClick={() => setStep(3)}
+                onClick={() => navigate(3)}
               >
                 下一步：选阵型
                 <ArrowRight size={16} />
@@ -1263,7 +1406,7 @@ export function OnboardingWizard({ s, update, go, notify, generate, busy, onClos
             />
 
             <footer className="pfow-foot">
-              <button type="button" className="pfow-back" onClick={() => setStep(2)}>
+              <button type="button" className="pfow-back" onClick={() => navigate(2)}>
                 <ArrowLeft size={15} />
                 上一步
               </button>

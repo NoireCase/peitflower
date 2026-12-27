@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { fresh } from '../src/data';
 import type { Field, Garden, Policy, Stage } from '../src/model';
-import { buildTasks, fieldCode, goalGroupsOf, policyFor } from '../src/tasks';
+import { buildTasks, fieldCode, goalGroupsOf, policyFor, recipeKey } from '../src/tasks';
 import { planGarden } from '../src/placement';
 import { applyPlan } from '../src/engine';
 import { currentGroups } from '../src/inspection';
@@ -320,6 +320,82 @@ describe('均衡繁育算法', () => {
     const applied = applyPlan(g, recommended);
     expect(applied.layout).toEqual(recommended.layout);
     expect(JSON.stringify(g)).toBe(before);
+  });
+
+  it('同一子代多条产出路线共享目标：2 绯粉 + 2 淡蓝形成 2 个星漫杂交组而不是让自交路线独占 goal', () => {
+    const make = (selfInField: boolean): Garden => {
+      const g = emptyGarden();
+      g.fields = [{ ...field('f', '风铃草田', 1, 1, 8, 4), policy: policy(['风铃草']) }];
+      g.album = ['绯粉风铃草', '淡蓝风铃草'];
+      if (selfInField) {
+        putPlant(g, '1,1', '绯粉风铃草');
+        putPlant(g, '2,1', '绯粉风铃草');
+      }
+      putStock(g, '绯粉风铃草', 'plant', 2);
+      putStock(g, '淡蓝风铃草', 'plant', 2);
+      return g;
+    };
+    const selfKey = recipeKey('绯粉风铃草', '绯粉风铃草', '星漫风铃草');
+    const crossKey = recipeKey('绯粉风铃草', '淡蓝风铃草', '星漫风铃草');
+    const recipeOf = (plan: ReturnType<typeof planGarden>[number], grp: { a: string; b: string; child: string }): string => {
+      const a = plan.layout[grp.a];
+      const b = plan.layout[grp.b];
+      return a && b ? recipeKey(a.id, b.id, grp.child) : '';
+    };
+    const count = (plan: ReturnType<typeof planGarden>[number], key: string): number =>
+      plan.groups.filter((grp) => recipeOf(plan, grp) === key).length;
+
+    const freshGarden = make(false);
+    const tasks = buildTasks(freshGarden);
+    expect(tasks.find((t) => t.id === crossKey)?.goal).toBe(5);
+    expect(tasks.find((t) => t.id === selfKey)?.goal).toBe(0);
+    expect(tasks.find((t) => t.id === crossKey)?.spaces).toBe(2);
+    for (const phase of ['initial', 'daily'] as const) {
+      const plans = planGarden(freshGarden, phase);
+      expect(plans.length).toBeGreaterThan(0);
+      for (const plan of plans) {
+        expect(count(plan, crossKey)).toBe(2);
+        expect(count(plan, selfKey)).toBe(0);
+        expect(() => applyPlan(freshGarden, plan)).not.toThrow();
+      }
+    }
+
+    const dailyGarden = make(true);
+    expect(currentGroups(dailyGarden).filter((grp) => recipeKey('绯粉风铃草', '绯粉风铃草', grp.child) === selfKey)).toHaveLength(1);
+    const dailyPlans = planGarden(dailyGarden, 'daily');
+    expect(dailyPlans.length).toBeGreaterThan(0);
+    for (const plan of dailyPlans) {
+      expect(count(plan, crossKey)).toBe(2);
+      expect(count(plan, selfKey)).toBe(1);
+      expect(() => applyPlan(dailyGarden, plan)).not.toThrow();
+    }
+  });
+
+  it('每日补种共享亲本按 tier 升序、priority 降序：仅 1 株黄风铃草时优先配绯粉而不是淡蓝', () => {
+    const g = emptyGarden();
+    g.fields = [{ ...field('f', '风铃草田', 1, 1, 12, 4), policy: policy(['风铃草']) }];
+    g.album = ['白风铃草', '黄风铃草', '青风铃草', '浅粉风铃草', '淡蓝风铃草', '绯粉风铃草', '星漫风铃草'];
+    g.goalGroups = 1;
+    g.layout = {
+      '1,1': { id: '黄风铃草', stage: 'plant' },
+      '2,1': { id: '浅粉风铃草', stage: 'plant' },
+      '6,1': { id: '黄风铃草', stage: 'plant' },
+      '7,1': { id: '青风铃草', stage: 'plant' },
+    };
+    putStock(g, '黄风铃草', 'plant', 1);
+    putStock(g, '浅粉风铃草', 'plant', 1);
+    putStock(g, '青风铃草', 'plant', 1);
+
+    const plans = planGarden(g, 'daily');
+    expect(plans.length).toBeGreaterThan(0);
+    for (const plan of plans) {
+      const children = plan.groups.map((grp) => grp.child);
+      expect(children.filter((child) => child === '绯粉风铃草')).toHaveLength(2);
+      expect(children.filter((child) => child === '淡蓝风铃草')).toHaveLength(1);
+      expect(plan.steps.some((step) => step.kind === 'add' && step.plant.id === '黄风铃草')).toBe(true);
+      expect(plan.steps.some((step) => step.kind === 'add' && step.plant.id === '青风铃草')).toBe(true);
+      expect(() => applyPlan(g, plan)).not.toThrow();
+    }
   });
 });
 

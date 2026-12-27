@@ -1,0 +1,103 @@
+[CmdletBinding()]
+param(
+    [switch]$SkipBundle
+)
+
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$tools = Join-Path (Split-Path $root -Parent) '_tools'
+
+# This checkout's build host keeps its portable toolchain beside the repository,
+# in ..\_tools. Nothing in the app itself depends on that location.
+$nodeDir = Get-ChildItem -LiteralPath $tools -Directory -Filter 'node-*-win-x64' -ErrorAction SilentlyContinue |
+    Sort-Object Name -Descending | Select-Object -First 1
+$mingwDir = Get-ChildItem -LiteralPath $tools -Directory -Filter 'winlibs*' -ErrorAction SilentlyContinue |
+    ForEach-Object { Join-Path $_.FullName 'mingw64\bin' } |
+    Where-Object { Test-Path (Join-Path $_ 'gcc.exe') } |
+    Select-Object -First 1
+$cargoBin = Join-Path $tools 'cargo\bin'
+$cargoExe = Join-Path $cargoBin 'cargo.exe'
+
+if (-not $nodeDir -or -not (Test-Path $cargoExe) -or -not $mingwDir) {
+    throw "Portable toolchain not found: expected Node, Rust/Cargo and WinLibs under ..\_tools."
+}
+
+$env:RUSTUP_HOME = Join-Path $tools 'rustup'
+$env:CARGO_HOME = Join-Path $tools 'cargo'
+$env:CC_x86_64_pc_windows_gnu = Join-Path $mingwDir 'x86_64-w64-mingw32-gcc.exe'
+$env:AR_x86_64_pc_windows_gnu = Join-Path $mingwDir 'ar.exe'
+$env:Path = @(
+    $nodeDir.FullName,
+    $mingwDir,
+    $cargoBin,
+    $env:Path
+) -join ';'
+
+$node = Join-Path $nodeDir.FullName 'node.exe'
+$tauriCli = Join-Path $root 'node_modules\@tauri-apps\cli\tauri.js'
+$arguments = @($tauriCli, 'build', '--target', 'x86_64-pc-windows-gnu')
+if ($SkipBundle) {
+    $arguments += '--no-bundle'
+}
+
+Push-Location $root
+try {
+    & $node @arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "Tauri build failed with exit code $LASTEXITCODE."
+    }
+} finally {
+    Pop-Location
+}
+
+if ($SkipBundle) {
+    Write-Host 'Compiled only; no installer or portable package was generated.'
+    exit 0
+}
+
+$version = (Get-Content -LiteralPath (Join-Path $root 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version
+$recognizerDir = Join-Path $root 'src-tauri\recognizer'
+if (-not (Test-Path -LiteralPath (Join-Path $recognizerDir 'runtime\python\python.exe'))) {
+    throw 'Missing recognizer runtime (src-tauri\recognizer\runtime\python\python.exe).'
+}
+$releaseBase = Join-Path $root 'src-tauri\target\x86_64-pc-windows-gnu\release'
+$builtExe = Join-Path $releaseBase 'peitflower.exe'
+$loader = Join-Path $releaseBase 'WebView2Loader.dll'
+$setupName = "Peitflower_$($version)_x64-setup.exe"
+$setup = Join-Path $releaseBase "bundle\nsis\$setupName"
+
+foreach ($required in @($builtExe, $loader, $setup)) {
+    if (-not (Test-Path -LiteralPath $required)) {
+        throw "Missing build output: $required"
+    }
+}
+
+$releaseDir = Join-Path $root 'release'
+$portableDir = Join-Path $releaseDir 'portable\Peitflower'
+if (Test-Path -LiteralPath $portableDir) {
+    Remove-Item -LiteralPath $portableDir -Recurse -Force
+}
+New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+Copy-Item -LiteralPath $setup -Destination (Join-Path $releaseDir $setupName) -Force
+Copy-Item -LiteralPath $builtExe -Destination (Join-Path $portableDir 'Peitflower.exe') -Force
+Copy-Item -LiteralPath $loader -Destination (Join-Path $portableDir 'WebView2Loader.dll') -Force
+Copy-Item -LiteralPath (Join-Path $root 'src-tauri\portable-readme.txt') -Destination (Join-Path $portableDir 'README.txt') -Force
+Copy-Item -LiteralPath $recognizerDir -Destination (Join-Path $portableDir 'recognizer') -Recurse -Force
+
+$portableZip = Join-Path $releaseDir "Peitflower_$($version)_x64-portable.zip"
+if (Test-Path -LiteralPath $portableZip) {
+    Remove-Item -LiteralPath $portableZip -Force
+}
+Compress-Archive -LiteralPath $portableDir -DestinationPath $portableZip -CompressionLevel Optimal
+
+$sums = @(
+    (Join-Path $releaseDir $setupName),
+    $portableZip
+) | ForEach-Object {
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_).Hash.ToLowerInvariant()
+    "$hash  $(Split-Path $_ -Leaf)"
+}
+$sums | Set-Content -LiteralPath (Join-Path $releaseDir 'SHA256SUMS.txt') -Encoding ASCII
+
+Write-Host "Installer: $(Join-Path $releaseDir $setupName)"
+Write-Host "Portable zip: $portableZip"

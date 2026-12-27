@@ -1,5 +1,5 @@
 import { flowers, quality, recipes as builtinRecipes } from './data';
-import type { Field, Garden, Group, Layout, Phase, Plan, Plant, Policy, Stage, Step, Stock } from './model';
+import type { Field, Formation, Garden, Group, Layout, Phase, Plan, Plant, Policy, Stage, Step, Stock } from './model';
 import type { Task } from './tasks';
 import { affinity, buildTasks, fieldCode, neighbors, policyFor, recipeKey, speciesOf, usableRecipes } from './tasks';
 import { currentGroups, pendingGroups } from './inspection';
@@ -14,6 +14,17 @@ import {
   type DepGraph,
 } from './breeding';
 import {
+  checkGroupFieldPolicies,
+  checkGroupHard,
+  groupRequiresStrictRows,
+  isKeptGroup,
+  isKeptParent,
+  recordGroupFieldPolicies,
+  resolveGroupContexts,
+  skipSpaceBlankFor,
+} from './group-rules';
+import {
+  allowsPartitionedMix,
   effectiveFormation,
   formationCellAllows,
   hasExplicitSpeciesScope,
@@ -21,18 +32,24 @@ import {
   isTypicalCode,
   parentCellAllows,
   parentGeometry,
+  partitionColumnAllowsSpecies,
   plantCellAllowsWithOverflow,
   policyAllowsItem,
   requiresStrictRows,
   spaceCellAllows,
+  validateFieldPartitionedMix,
 } from './zones';
 import {
+  computePlanExcluded,
   initialCandidates,
   planMultiFieldInitial,
   speciesGroup,
   type FieldSpec,
+  type MultiFieldResult,
   type ZoneBed,
 } from './initialZones';
+import { compareFormationScore } from './formations';
+import { fillProductionLayout } from './production';
 
 export { normalizeGardenV2, recipeSpeciesValid };
 
@@ -86,13 +103,6 @@ function sortKeys(keys: string[]): string[] {
 
 function inField(f: Field, x: number, y: number): boolean {
   return x >= f.x && x < f.x + f.w && y >= f.y && y < f.y + f.h;
-}
-
-/** 横排规划组合：必须同一行且左右相邻（列差 1）。 */
-function horizontalPair(a: string, b: string): boolean {
-  const pa = parseKey(a);
-  const pb = parseKey(b);
-  return pa !== null && pb !== null && pa.y === pb.y && Math.abs(pa.x - pb.x) === 1;
 }
 
 function samePlant(a: Plant | undefined, b: Plant | undefined): boolean {
@@ -767,6 +777,85 @@ function registerFieldTask(
   fieldTaskCounts.set(k, (fieldTaskCounts.get(k) ?? 0) + 1);
 }
 
+function selectValidPlanGroups(
+  g: Garden,
+  plan: Plan,
+  rawGroups: Group[],
+  allowDefaultPartition: boolean,
+): Group[] {
+  const layout = plan.layout;
+  const touched = new Set<string>();
+  for (const st of plan.steps) {
+    if (st.from !== undefined) touched.add(st.from);
+    if (st.to !== undefined) touched.add(st.to);
+  }
+  const legacyCell = (key: string, plant: Plant): boolean => {
+    if (!isKeptParent(g, layout, plan.phase, touched, key)) return false;
+    const old = g.layout[key];
+    return old !== undefined && old.id === plant.id && old.stage === plant.stage;
+  };
+  const recipeKeys = new Set(
+    usableRecipes(g).map((r) => recipeKey(r.a, r.b, r.child)),
+  );
+  const rawLimit = g.rules.limit;
+  const limit =
+    rawLimit === null || rawLimit === undefined
+      ? Number.POSITIVE_INFINITY
+      : Number.isFinite(Number(rawLimit))
+        ? Math.max(0, Math.floor(Number(rawLimit)))
+        : Number.POSITIVE_INFINITY;
+  const usedCoords = new Set<string>();
+  const fieldSpecies = new Map<string, Set<string>>();
+  const fieldRecipes = new Map<string, Set<string>>();
+  const out: Group[] = [];
+  for (const grp of rawGroups) {
+    if (out.length >= limit) break;
+    if (usedCoords.has(grp.a) || usedCoords.has(grp.b) || usedCoords.has(grp.space)) continue;
+    const plantA = layout[grp.a];
+    const plantB = layout[grp.b];
+    if (!plantA || !plantB) continue;
+    const resolved = resolveGroupContexts(g, grp);
+    if (!resolved.ok) continue;
+    const cells = resolved.cells;
+    const keepA = legacyCell(grp.a, plantA);
+    const keepB = legacyCell(grp.b, plantB);
+    const keptGroup = isKeptGroup(g, layout, plan.phase, touched, grp);
+    const strictRows = groupRequiresStrictRows(g, cells);
+    const checked = checkGroupHard(g, grp, {
+      layout,
+      allowDefaultPartition,
+      legacyA: keepA,
+      legacyB: keepB,
+      requireHorizontal: strictRows && (plan.phase === 'initial' || !keptGroup),
+      skipSpaceBlank: skipSpaceBlankFor(allowDefaultPartition, cells.space),
+      forbidLockedField: !keptGroup,
+      checkIsolation: true,
+    });
+    if (!checked.ok) continue;
+    const recipe = recipeKey(plantA.id, plantB.id, grp.child);
+    if (!recipeKeys.has(recipe)) continue;
+    const taskSpecies = speciesOf(plantA.id);
+    const policyFail = checkGroupFieldPolicies(
+      g,
+      layout,
+      cells,
+      grp,
+      taskSpecies,
+      recipe,
+      fieldSpecies,
+      fieldRecipes,
+      { keptGroup, legacyCell },
+    );
+    if (policyFail) continue;
+    recordGroupFieldPolicies(cells, taskSpecies, recipe, fieldSpecies, fieldRecipes);
+    usedCoords.add(grp.a);
+    usedCoords.add(grp.b);
+    usedCoords.add(grp.space);
+    out.push({ ...grp });
+  }
+  return out;
+}
+
 function hardValidGroup(
   ctx: Ctx,
   grp: Group,
@@ -774,52 +863,22 @@ function hardValidGroup(
   requireHorizontal = true,
   skipTypicalBlank = false,
 ): boolean {
-  const pa = parseKey(grp.a);
-  const pb = parseKey(grp.b);
-  const sp = parseKey(grp.space);
-  if (!pa || !pb || !sp) return false;
-  const fa = ctx.fieldAt.get(grp.a);
-  const fb = ctx.fieldAt.get(grp.b);
-  const fs = ctx.fieldAt.get(grp.space);
-  if (!fa || !fb || !fs || fa.f.id !== fb.f.id || fa.f.id !== fs.f.id) return false;
-  if (!fa.breed || fa.storage) return false;
   const pla = ctx.g.layout[grp.a];
   const plb = ctx.g.layout[grp.b];
   if (!pla || !plb) return false;
-  if (!currentParentStage(ctx.g.rules, pla.stage) || !currentParentStage(ctx.g.rules, plb.stage)) return false;
   const tid = recipeKey(pla.id, plb.id, grp.child);
   if (!taskIds.has(tid)) return false;
-  if (requireHorizontal ? !horizontalPair(grp.a, grp.b) : !neighbors(ctx.g, grp.a, grp.b)) return false;
-  // 现有实际布局中的亲本即使位于历史位置（如旧偶数行）也按实际组保留，
-  // 不再因模板/区域偏好被误判为无效；新增与移动仍严格走 parentCellAllows。
-  void pa;
-  void pb;
-  if (ctx.g.layout[grp.space]) return false;
-  if (ctx.locks.has(grp.space)) return false;
-  const tile = ctx.g.tiles[grp.space];
-  if (tile === 'road' || tile === 'block' || tile === 'off') return false;
-  if (!spaceCellAllows(ctx.g, fa.f, fa.p, fa.code, sp.x, sp.y, skipTypicalBlank)) return false;
-  const nA = neighbors(ctx.g, grp.space, grp.a);
-  const nB = neighbors(ctx.g, grp.space, grp.b);
-  if (!(ctx.g.rules.spawn === 'either' ? nA || nB : nA && nB)) return false;
-  if (ctx.g.rules.isolate && !isolatedFromLayout(ctx, ctx.g.layout, grp.a, grp.b)) {
-    // 自身与 mate 在布局中，忽略这两格后检查其他邻近花株。
-    const raw = Number.isFinite(ctx.g.rules.distance) ? Math.floor(ctx.g.rules.distance) : 1;
-    const d = Math.max(1, Math.min(8, raw));
-    for (const self of [grp.a, grp.b]) {
-      const pt = parseKey(self);
-      if (!pt) return false;
-      for (let dy = -d; dy <= d; dy++) {
-        for (let dx = -d; dx <= d; dx++) {
-          if (dx === 0 && dy === 0) continue;
-          const nk = keyNow(pt.x + dx, pt.y + dy);
-          if (nk === grp.a || nk === grp.b) continue;
-          if (ctx.g.layout[nk] && neighbors(ctx.g, self, nk)) return false;
-        }
-      }
-    }
-  }
-  return true;
+  // 现状中既有的物理组允许位于历史位置（如旧偶数行），因此只校验共享组的硬约束：
+  // 跨田全局坐标、各格各自的田策略、生花空位、spawn 与隔离；不校验亲本模板。
+  const checked = checkGroupHard(ctx.g, grp, {
+    layout: ctx.g.layout,
+    legacyA: true,
+    legacyB: true,
+    requireHorizontal,
+    skipSpaceBlank: skipTypicalBlank,
+    checkIsolation: true,
+  });
+  return checked.ok;
 }
 
 function adjustmentsOf(plan: Plan): number {
@@ -840,6 +899,10 @@ function clonePlanWithName(plan: Plan, name: string): Plan {
     })),
     warnings: [...plan.warnings],
     phase: plan.phase,
+    ...(plan.formation !== undefined ? { formation: plan.formation } : {}),
+    ...(plan.excluded !== undefined ? { excluded: plan.excluded.map((e) => ({ ...e })) } : {}),
+    ...(plan.isolatedCoords !== undefined ? { isolatedCoords: [...plan.isolatedCoords] } : {}),
+    ...(plan.summary !== undefined ? { summary: { ...plan.summary } } : {}),
   };
 }
 
@@ -1392,13 +1455,14 @@ function fillStorageFields(g: Garden, ctx: Ctx, layout: Layout): void {
       else if (items.length > 0) chosenSpecies = speciesOf(items[0]?.id ?? '') || null;
     }
     const cells: string[] = [];
+    const effFormation = effectiveFormation(g, fc.f, fc.p);
     for (let y = fc.f.y; y < fc.f.y + fc.f.h; y += 1) {
       for (let x = fc.f.x; x < fc.f.x + fc.f.w; x += 1) {
         if (fc.p.gap > 0 && x === fc.f.x + fc.f.w - 1) continue;
-        if ((y - fc.f.y) % 2 !== 0) continue;
+        if (requiresStrictRows(g, fc.f, fc.p) && (y - fc.f.y) % 2 !== 0) continue;
         const k = keyNow(x, y);
         if (layout[k] || ctx.locks.has(k) || g.tiles[k] !== undefined) continue;
-        if (!parentGeometry(fc.f, fc.p, fc.code, x, y)) continue;
+        if (!parentGeometry(fc.f, fc.p, fc.code, x, y, effFormation)) continue;
         cells.push(k);
       }
     }
@@ -1412,7 +1476,7 @@ function fillStorageFields(g: Garden, ctx: Ctx, layout: Layout): void {
         if (layout[cell]) continue;
         const pt = parseKey(cell);
         if (!pt) continue;
-        if (!parentCellAllows(g, fc.f, fc.p, fc.code, pt.x, pt.y, it.id)) continue;
+        if (!hardPlantCellAllowed(g, fc.f, fc.p, pt.x, pt.y, it.id, true)) continue;
         layout[cell] = { id: it.id, stage: it.stage };
         const rec = remainingInv.get(it.id);
         if (rec) rec[it.stage] = Math.max(0, rec[it.stage] - 1);
@@ -2015,10 +2079,34 @@ type DailyCandidate = {
 };
 
 type DailyConfig = { allowAdjust: boolean; pending: boolean; maxPending: number };
+type DailyPrecomputed = {
+  allTasksRaw: Task[];
+  rawCurrent: Group[];
+  rawPending: Group[];
+};
+type DailyResult = {
+  plan: Plan;
+  hitPendingCap: boolean;
+  hadAdjustments: boolean;
+};
 
-function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan {
+function buildDailyPlan(
+  g: Garden,
+  variant: Variant,
+  config: DailyConfig,
+  precomputed?: DailyPrecomputed,
+): Plan {
+  return buildDailyPlanInternal(g, variant, config, precomputed).plan;
+}
+
+function buildDailyPlanInternal(
+  g: Garden,
+  variant: Variant,
+  config: DailyConfig,
+  precomputed?: DailyPrecomputed,
+): DailyResult {
   const ctx = makeCtx(g);
-  const allTasksRaw = buildTasks(g, []);
+  const allTasksRaw = precomputed ? precomputed.allTasksRaw : buildTasks(g, []);
   const allTaskIds = new Set(allTasksRaw.map((t) => t.id));
   const deps = buildDeps(
     (g.recipes ?? []).filter(
@@ -2045,11 +2133,11 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
   const pendingCellsByTask = new Map<string, Set<string>>();
 
   // 保留现有合理的当前组（互斥、模板/区域/锁定校验）。
-  const rawCurrent = currentGroups(g);
+  const rawCurrent = precomputed ? precomputed.rawCurrent : currentGroups(g);
   // 已有物理组（当前+等待）的配方映射：供日常候选邻接校验，避免把新组合贴到既有不同配方旁或破坏交替方向。
   const existingRecipeAt = new Map<string, string>();
   {
-    const rawPending = pendingGroups(g, rawCurrent);
+    const rawPending = precomputed ? precomputed.rawPending : pendingGroups(g, rawCurrent);
     for (const grp of [...rawCurrent, ...rawPending]) {
       const pa = g.layout[grp.a];
       const pb = g.layout[grp.b];
@@ -2060,29 +2148,40 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
     }
   }
   const fieldRecipes = new Map<string, Set<string>>();
+  const fieldSpecies = new Map<string, Set<string>>();
   for (const grp of rawCurrent) {
     if (!hardValidGroup(ctx, grp, allTaskIds, false)) continue;
-    const fa = ctx.fieldAt.get(grp.a);
-    if (!fa) continue;
+    const resolved = resolveGroupContexts(ctx.g, grp);
+    if (!resolved.ok) continue;
     const pa = layout[grp.a];
     const pb = layout[grp.b];
     if (!pa || !pb) continue;
     const tid = recipeKey(pa.id, pb.id, grp.child);
     const task = taskById.get(tid);
     if (!task) continue;
-    const max = fa.p.maxTasks === null ? null : Math.max(0, Math.floor(fa.p.maxTasks));
-    const recipes = fieldRecipes.get(fa.f.id);
-    const known = recipes ? recipes.has(tid) : false;
-    if (max !== null && !known && (recipes ? recipes.size : 0) >= max) continue;
-    if (recipes) recipes.add(tid);
-    else fieldRecipes.set(fa.f.id, new Set([tid]));
+    const involved = resolved.cells.distinct
+      .map((cell) => ctx.byId.get(cell.field.id))
+      .filter((fc): fc is FieldCtx => fc !== undefined);
+    if (involved.length === 0) continue;
+    const policyFail = checkGroupFieldPolicies(
+      ctx.g,
+      layout,
+      resolved.cells,
+      grp,
+      task.species,
+      tid,
+      fieldSpecies,
+      fieldRecipes,
+    );
+    if (policyFail) continue;
+    recordGroupFieldPolicies(resolved.cells, task.species, tid, fieldSpecies, fieldRecipes);
     groups.push({ ...grp });
     placedTask.set(grp.a, tid);
     placedTask.set(grp.b, tid);
     usedParents.add(grp.a);
     usedParents.add(grp.b);
     usedSpaces.add(grp.space);
-    registerFieldTask(fa, task, fieldTaskIds, fieldTaskCounts);
+    for (const fc of involved) registerFieldTask(fc, task, fieldTaskIds, fieldTaskCounts);
   }
 
   const limitRaw = g.rules.limit;
@@ -2127,8 +2226,8 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
     fieldTaskCounts.clear();
     placedTask.clear();
     for (const grp of groups) {
-      const fa = ctx.fieldAt.get(grp.a);
-      if (!fa) continue;
+      const resolved = resolveGroupContexts(ctx.g, grp);
+      if (!resolved.ok) continue;
       const pa = layout[grp.a];
       const pb = layout[grp.b];
       if (!pa || !pb) continue;
@@ -2137,7 +2236,10 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
       if (!task) continue;
       placedTask.set(grp.a, tid);
       placedTask.set(grp.b, tid);
-      registerFieldTask(fa, task, fieldTaskIds, fieldTaskCounts);
+      for (const cell of resolved.cells.distinct) {
+        const fc = ctx.byId.get(cell.field.id);
+        if (fc) registerFieldTask(fc, task, fieldTaskIds, fieldTaskCounts);
+      }
     }
   };
 
@@ -2145,8 +2247,9 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
     const mine = groupsForTask(task);
     const fieldsWithTask = new Set<string>();
     for (const grp of mine) {
-      const fa = ctx.fieldAt.get(grp.a);
-      if (fa) fieldsWithTask.add(fa.f.id);
+      const resolved = resolveGroupContexts(ctx.g, grp);
+      if (!resolved.ok) continue;
+      for (const cell of resolved.cells.distinct) fieldsWithTask.add(cell.field.id);
     }
     const scored: { fc: FieldCtx; same: number; score: number }[] = [];
     for (const fc of ctx.fields) {
@@ -2713,6 +2816,7 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
   }
 
   // 2. 花苞待成熟位置增量安排（不进入 plan.groups）。
+  let hitPendingCap = false;
   if (config.pending && g.rules.eligible.includes('plant') && !budEnabled(g.rules)) {
     for (const task of baseTasks) {
       if (groups.length >= limit) break;
@@ -2740,6 +2844,7 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
         if (shrinkOne(task, true)) continue;
         break;
       }
+      if (made >= config.maxPending) hitPendingCap = true;
     }
   }
 
@@ -2769,13 +2874,22 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
         }
       }
     }
-    const priorityOfRecipe = (r: { a: string; b: string; child: string }): number => {
-      const tier = !g.album.includes(r.child) ? 0 : neededDaily.has(r.child) ? 1 : 2;
-      return tier * 1_000_000 + (taskById.get(recipeKey(r.a, r.b, r.child))?.priority ?? 0);
-    };
+    const tierOfRecipe = (r: { child: string }): number =>
+      !g.album.includes(r.child) ? 0 : neededDaily.has(r.child) ? 1 : 2;
+    const taskPriorityOfRecipe = (r: { a: string; b: string; child: string }): number =>
+      taskById.get(recipeKey(r.a, r.b, r.child))?.priority ?? 0;
+    // 升序排 tier（未解锁目标优先），同一 tier 内按任务 priority 降序（越大越优先）。
     const dailyRecipes = usableDaily
-      .map((r) => ({ a: r.a, b: r.b, child: r.child, self: r.a === r.b, key: recipeKey(r.a, r.b, r.child), priority: priorityOfRecipe(r) }))
-      .sort((x, y) => x.priority - y.priority || x.key.localeCompare(y.key));
+      .map((r) => ({
+        a: r.a,
+        b: r.b,
+        child: r.child,
+        self: r.a === r.b,
+        key: recipeKey(r.a, r.b, r.child),
+        tier: tierOfRecipe(r),
+        priority: taskPriorityOfRecipe(r),
+      }))
+      .sort((x, y) => x.tier - y.tier || y.priority - x.priority || x.key.localeCompare(y.key));
     const recipesBySpeciesDaily = new Map<string, typeof dailyRecipes>();
     for (const r of dailyRecipes) {
       const sp = speciesOf(r.a);
@@ -3070,18 +3184,7 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
           for (let i = 0; i < sets.bp; i += 1) pairs.push({ left: 'bud', right: 'plant' });
           if (pairs.length > 0) blocks.push({ kind: 'pair', key: r.key, child: r.child, leftId: r.a, rightId: r.b, pairs });
         }
-        const singles: Array<{ id: string; cells: Stage[] }> = [];
-        for (const id of ids) {
-          const rec = rem.get(id);
-          if (!rec) continue;
-          const cells: Stage[] = [];
-          for (let i = 0; i < rec.plant; i += 1) cells.push('plant');
-          for (let i = 0; i < rec.bud; i += 1) cells.push('bud');
-          if (cells.length > 0) singles.push({ id, cells });
-          rec.plant = 0; rec.bud = 0;
-        }
-        singles.sort((x, y) => y.cells.length - x.cells.length || x.id.localeCompare(y.id, 'zh-Hans-CN'));
-        for (const s of singles) blocks.push({ kind: 'single', id: s.id, cells: s.cells });
+        // 仅保留繁育配对块；未配对单株统一交给后续生产填充模块执行动态均衡（Water-filling）与安全隔离校验。
         const strictPacks = buildDayPacks(sp, false);
         for (const block of blocks) {
           const left = placeDayBlock(block, strictPacks);
@@ -3089,32 +3192,10 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
         }
       }
       if (leftoverBlocks.length > 0) {
-        const leftoverSingles: Array<{ id: string; cells: Stage[] }> = [];
         for (const block of leftoverBlocks) {
-          const overflowPacks = buildDayPacks(speciesOf(block.kind === 'single' ? block.id : block.leftId), true);
-          const left = placeDayBlock(block, overflowPacks);
-          if (!left) continue;
-          if (left.kind === 'single') {
-            leftoverSingles.push({ id: left.id, cells: left.cells });
-          } else {
-            const grouped = new Map<string, Stage[]>();
-            for (const pair of left.pairs) {
-              const arrL = grouped.get(left.leftId) ?? [];
-              arrL.push(pair.left);
-              grouped.set(left.leftId, arrL);
-              const arrR = grouped.get(left.rightId) ?? [];
-              arrR.push(pair.right);
-              grouped.set(left.rightId, arrR);
-            }
-            for (const [id, cells] of grouped) leftoverSingles.push({ id, cells });
-          }
-        }
-        leftoverSingles.sort((x, y) => y.cells.length - x.cells.length || x.id.localeCompare(y.id, 'zh-Hans-CN'));
-        for (const single of leftoverSingles) {
-          let left: DayBlock | null = { kind: 'single', id: single.id, cells: single.cells };
-          const sp = speciesOf(single.id);
-          left = placeDayBlock(left, buildDayPacks(sp, false));
-          if (left) placeDayBlock(left, buildDayPacks(sp, true));
+          if (block.kind !== 'pair') continue;
+          const overflowPacks = buildDayPacks(speciesOf(block.leftId), true);
+          placeDayBlock(block, overflowPacks);
         }
       }
 
@@ -3157,6 +3238,27 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
         for (const plant of Object.values(layout)) {
           fieldIdCounts.set(plant.id, (fieldIdCounts.get(plant.id) ?? 0) + 1);
         }
+        const hasActiveRecipeNeighbor = (cellKey: string, plantId: string): boolean => {
+          const pt = parseKey(cellKey);
+          if (!pt) return false;
+          for (let dy = -1; dy <= 1; dy += 1) {
+            for (let dx = -1; dx <= 1; dx += 1) {
+              if (dx === 0 && dy === 0) continue;
+              const nk = keyNow(pt.x + dx, pt.y + dy);
+              const other = layout[nk];
+              if (!other || (other.stage !== 'plant' && other.stage !== 'bud')) continue;
+              if (!neighbors(g, cellKey, nk)) continue;
+              const [a, b] = plantId < other.id ? [plantId, other.id] : [other.id, plantId];
+              if (recipeChildByPair.has(`${a}|${b}`)) return true;
+            }
+          }
+          return false;
+        };
+        const breedingParentSet = new Set<string>();
+        for (const r of usableDaily) {
+          breedingParentSet.add(r.a);
+          breedingParentSet.add(r.b);
+        }
         const candidateCells: CandidateCell[] = [];
         for (const [key, plant] of Object.entries(layout)) {
           if (groupedParents.has(key)) continue;
@@ -3165,6 +3267,8 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
           if (!fc || fc.lockedField || fc.storage) continue;
           const pt = parseKey(key);
           if (!pt) continue;
+          // 保护高密阵型中仍在参与邻接繁育的亲本，避免被替换逻辑误回收。
+          if (hasActiveRecipeNeighbor(key, plant.id)) continue;
           // 保护田间每种花至少保留一株，避免回收最后一份造成品种反复轮换。
           if ((fieldIdCounts.get(plant.id) ?? 0) <= 1) continue;
           candidateCells.push({ key, x: pt.x, y: pt.y, fc, plant, value: flowerValue(plant.id) });
@@ -3175,6 +3279,9 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
           // 满载时的价值回收只用于把田间尚未出现的新花首次引入；同种重复库存等待空位，
           // 保证确认后的布局对同一库存稳定，不会每天重复置换同质花株。
           if ((fieldIdCounts.get(id) ?? 0) > 0) continue;
+          // 已收录图鉴且无任何可用繁育配方的终点花，不得为替换而铲除正常生长的普通花/亲本
+          // （它们仍会在安全空位中由 fillProductionLayout 零搬动补种）。
+          if (g.album.includes(id) && !breedingParentSet.has(id)) continue;
           const stage: Stage | null = (row?.bud ?? 0) > 0 ? 'bud' : (row?.plant ?? 0) > 0 ? 'plant' : null;
           if (!stage) continue;
           const qty = stage === 'bud' ? (row?.bud ?? 0) : (row?.plant ?? 0);
@@ -3351,10 +3458,14 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
       if (!policyAllowsItem(fc.p, plant.id)) return false;
       if (!fc.p.mix) {
         const mySpecies = speciesOf(plant.id);
-        const speciesSet = fieldSpecies.get(fc.f.id);
-        if (speciesSet) {
-          for (const sp of speciesSet) {
-            if (sp !== mySpecies) return false;
+        if (allowsPartitionedMix(fc.f, fc.p)) {
+          if (!partitionColumnAllowsSpecies(fc.f, layout, pt.x - fc.f.x, mySpecies)) return false;
+        } else {
+          const speciesSet = fieldSpecies.get(fc.f.id);
+          if (speciesSet) {
+            for (const sp of speciesSet) {
+              if (sp !== mySpecies) return false;
+            }
           }
         }
       }
@@ -3444,7 +3555,22 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
     const simulateLocalAction = (action: LocalAction, fieldSpeciesInput?: Map<string, Set<string>>): SimResult | null => {
       const overlay = new Map<string, Plant | null>();
       const get = currentLayoutGetter(overlay);
-      const fieldSpecies = fieldSpeciesInput ?? new Map<string, Set<string>>();
+      const fieldSpecies = new Map<string, Set<string>>();
+      if (fieldSpeciesInput) {
+        for (const [fid, set] of fieldSpeciesInput) fieldSpecies.set(fid, new Set(set));
+      }
+      const addFieldSp = (k: string, id: string): void => {
+        const fc = ctx.fieldAt.get(k);
+        if (!fc) return;
+        const sp = speciesOf(id);
+        if (!sp) return;
+        let set = fieldSpecies.get(fc.f.id);
+        if (!set) {
+          set = new Set<string>();
+          fieldSpecies.set(fc.f.id, set);
+        }
+        set.add(sp);
+      };
       const addedCounts = new Map<string, number>();
       const removedCounts = new Map<string, number>();
       const changed = new Set<string>();
@@ -3457,6 +3583,7 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
           if (get(op.to)) return null;
           if (!canLocalPlace(src, op.to, get, fieldSpecies)) return null;
           overlay.set(op.to, { ...src });
+          addFieldSp(op.to, src.id);
           changed.add(op.to);
         } else if (op.kind === 'add') {
           const stockKey = `${op.id}\u0000${op.stage}`;
@@ -3467,6 +3594,7 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
           const plant: Plant = { id: op.id, stage: op.stage };
           if (!canLocalPlace(plant, op.to, get, fieldSpecies)) return null;
           overlay.set(op.to, plant);
+          addFieldSp(op.to, plant.id);
           changed.add(op.to);
         } else {
           const src = get(op.from);
@@ -3490,7 +3618,7 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
           const bKey = keyNow(ex + 1, pt.y);
           const fa = ctx.fieldAt.get(aKey);
           const fb = ctx.fieldAt.get(bKey);
-          if (!fa || !fb || fa.f.id !== fb.f.id) continue;
+          if (!fa || !fb) continue;
           edges.add(`${ex},${pt.y}`);
         }
       }
@@ -3529,7 +3657,7 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
       if (!valid) {
         const emptyOverlay = new Map<string, Plant | null>();
         const get = currentLayoutGetter(emptyOverlay);
-        valid = env.emptyKeys.filter((k) => canLocalPlace(plant, k, get, new Map()));
+        valid = env.emptyKeys.filter((k) => canLocalPlace(plant, k, get, env.fieldSpecies));
         env.parkingByKey.set(cacheKey, valid);
       }
       const tp = parseKey(targetKey);
@@ -3548,6 +3676,24 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
     };
     const generateLocalActions = (env: LocalEnv, mode: 'base' | 'stockPairs' | 'all' = 'all'): Array<{ action: LocalAction; quick: LocalScore }> => {
       const seen = new Set<string>();
+      let flatExactEvals = 0;
+      const MAX_FLAT_EXACT = 24;
+      const hasRecipeNeighbor = (cellKey: string): boolean => {
+        const pl = layout[cellKey];
+        const pt = parseKey(cellKey);
+        if (!pl || !pt) return false;
+        for (let dy = -1; dy <= 1; dy += 1) {
+          for (let dx = -1; dx <= 1; dx += 1) {
+            if (dx === 0 && dy === 0) continue;
+            const nk = keyNow(pt.x + dx, pt.y + dy);
+            const other = layout[nk];
+            if (!other) continue;
+            if (!pairByFlowers.has(pairKeyOf(pl.id, other.id))) continue;
+            if (neighbors(g, cellKey, nk)) return true;
+          }
+        }
+        return false;
+      };
       const addAction = (ops: LocalOp[], keepOnFlatQuick = false): void => {
         if (ops.length === 0) return;
         const action: LocalAction = { ops };
@@ -3568,6 +3714,8 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
         const quick = quickDeltaOfAction(sim);
         let finalQuick = quick;
         if (keepOnFlatQuick && quick.every((x) => x <= 0)) {
+          if (flatExactEvals >= MAX_FLAT_EXACT) return;
+          flatExactEvals += 1;
           // 两步让位会先移走占位花株，边级快速评分可能把原本不成立的旧边误算为损失；
           // 仅对快速评分为非正的让位动作补一次精确评分，避免漏掉预算内可形成的当前组。
           const exact = scoreExactLocal(applyOverlayLayout(sim));
@@ -3602,6 +3750,7 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
         return [...ids];
       };
       if (mode !== 'stockPairs') {
+      let reclaimBCount = 0;
       // A. 直接把未配对花株/花苞或库存亲本移到兼容亲本旁的空位（1 步移动或 0 步补入）。
       for (const p of env.unpaired) {
         const ppt = parseKey(p.key);
@@ -3644,18 +3793,19 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
               if (q.key === target || q.key === p.key) continue;
               if (partnerId === p.plant.id && q.key <= p.key) continue;
               if (!stagePairKind(p.plant.stage, q.plant.stage)) continue;
+              const allowFlatExact = !hasRecipeNeighbor(p.key) && !hasRecipeNeighbor(q.key);
               for (const park of parkingForBlocker(env, blocker, target)) {
                 if (park === q.key || park === target) continue;
                 addAction([
                   { kind: 'move', from: target, to: park },
                   { kind: 'move', from: q.key, to: target },
-                ], true);
+                ], allowFlatExact);
               }
               if (adjustments + 2 <= budget) {
                 addAction([
                   { kind: 'remove', from: target },
                   { kind: 'move', from: q.key, to: target },
-                ], true);
+                ], allowFlatExact);
               }
             }
             for (const stage of ['plant', 'bud'] as Stage[]) {
@@ -3672,6 +3822,39 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
                 { kind: 'remove', from: target },
                 { kind: 'add', to: target, id: partnerId, stage },
               ]);
+              // 满载场景（无空生花位）：在预算允许时回收邻近未配对生产株以腾出共享生花位。
+              if (adjustments + 2 <= budget) {
+                const tp = parseKey(target);
+                if (tp) {
+                  let hasEmptySpawn = false;
+                  const blockers: string[] = [];
+                  for (let dy = -1; dy <= 1; dy += 1) {
+                    for (let dx = -1; dx <= 1; dx += 1) {
+                      if (dx === 0 && dy === 0) continue;
+                      const sk = keyNow(ppt.x + dx, ppt.y + dy);
+                      if (sk === target) continue;
+                      if (!neighbors(g, sk, p.key) || !neighbors(g, sk, target)) continue;
+                      const sfc = ctx.fieldAt.get(sk);
+                      if (!sfc || !sfc.breed || sfc.storage || sfc.lockedField) continue;
+                      if (g.locks.includes(sk) || g.tiles[sk] !== undefined) continue;
+                      if (!layout[sk]) { hasEmptySpawn = true; break; }
+                      if (movableKeys.has(sk) && !env.protectedParents.has(sk)) blockers.push(sk);
+                    }
+                    if (hasEmptySpawn) break;
+                  }
+                  if (!hasEmptySpawn && reclaimBCount < 20) {
+                    for (const sb of blockers.slice(0, 2)) {
+                      if (reclaimBCount >= 20) break;
+                      reclaimBCount += 1;
+                      addAction([
+                        { kind: 'remove', from: target },
+                        { kind: 'add', to: target, id: partnerId, stage },
+                        { kind: 'remove', from: sb },
+                      ]);
+                    }
+                  }
+                }
+              }
             }
           }
         }
@@ -3726,7 +3909,10 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
           const freeCell = keyNow(pt.x + dx, pt.y);
           const ff = ctx.fieldAt.get(freeCell);
           if (!ff || ff.f.id !== t.fc.f.id) continue;
-          if (layout[freeCell] || env.protectedSpaces.has(freeCell) || g.locks.includes(freeCell) || g.tiles[freeCell] !== undefined) continue;
+          if (env.protectedSpaces.has(freeCell) || g.locks.includes(freeCell) || g.tiles[freeCell] !== undefined) continue;
+          const freeOccupied = Boolean(layout[freeCell]);
+          if (freeOccupied && (!movableKeys.has(freeCell) || env.protectedParents.has(freeCell))) continue;
+          if (freeOccupied && adjustments + 2 > budget) continue;
           const freePt = parseKey(freeCell);
           if (!freePt) continue;
           for (const { r, combos } of stockPairRecipes) {
@@ -3745,6 +3931,44 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
               }
               for (const o of oriented) {
                 if (cGenerated >= C_LIMIT) break;
+                if (freeOccupied) {
+                  // 田块满载：同时回收相邻两格未配对生产株以补入库存繁育对（必要时再回收 1 格生花位）。
+                  let hasEmptySpawn = false;
+                  const spawnBlockers: string[] = [];
+                  for (let dy = -1; dy <= 1; dy += 1) {
+                    for (let sdx = -1; sdx <= 1; sdx += 1) {
+                      if (sdx === 0 && dy === 0) continue;
+                      const sk = keyNow(pt.x + sdx, pt.y + dy);
+                      if (sk === o.lk || sk === o.rk) continue;
+                      if (!neighbors(g, sk, o.lk) || !neighbors(g, sk, o.rk)) continue;
+                      const sfc = ctx.fieldAt.get(sk);
+                      if (!sfc || !sfc.breed || sfc.storage || sfc.lockedField) continue;
+                      if (g.locks.includes(sk) || g.tiles[sk] !== undefined) continue;
+                      if (!layout[sk]) { hasEmptySpawn = true; break; }
+                      if (movableKeys.has(sk) && !env.protectedParents.has(sk)) spawnBlockers.push(sk);
+                    }
+                    if (hasEmptySpawn) break;
+                  }
+                  if (hasEmptySpawn) {
+                    pushC([
+                      { kind: 'remove', from: t.key },
+                      { kind: 'remove', from: freeCell },
+                      { kind: 'add', to: o.lk, id: o.li, stage: o.ls },
+                      { kind: 'add', to: o.rk, id: o.ri, stage: o.rs },
+                    ]);
+                  } else if (adjustments + 3 <= budget) {
+                    for (const sbKey of spawnBlockers.slice(0, 1)) {
+                      if (!pushC([
+                        { kind: 'remove', from: t.key },
+                        { kind: 'remove', from: freeCell },
+                        { kind: 'remove', from: sbKey },
+                        { kind: 'add', to: o.lk, id: o.li, stage: o.ls },
+                        { kind: 'add', to: o.rk, id: o.ri, stage: o.rs },
+                      ])) break;
+                    }
+                  }
+                  continue;
+                }
                 for (const park of parkingForBlocker(env, blocker, t.key)) {
                   if (park === freeCell || park === t.key) continue;
                   if (!pushC([
@@ -3915,8 +4139,7 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
   if (back > 0) warnings.push(`已从背包补入 ${back} 株并保持其他布局稳定`);
   if (groups.length === 0) warnings.push('当前没有有效成熟繁育组');
 
-  void variant;
-  return {
+  const finalDailyPlan: Plan = {
     name: '',
     layout,
     groups: groups.map((grp) => ({ ...grp })),
@@ -3924,6 +4147,11 @@ function buildDailyPlan(g: Garden, variant: Variant, config: DailyConfig): Plan 
     warnings,
     phase: 'daily',
   };
+  finalDailyPlan.groups = selectValidPlanGroups(g, finalDailyPlan, finalDailyPlan.groups, false);
+  finalDailyPlan.excluded = computePlanExcluded(g, finalDailyPlan.layout, usableRecipes(g));
+  const hadAdjustments = steps.some((s) => s.kind === 'move' || s.kind === 'remove');
+  void variant;
+  return { plan: finalDailyPlan, hitPendingCap, hadAdjustments };
 }
 
 function dailyPlanName(variant: Variant): string {
@@ -4016,6 +4244,17 @@ function hardValidPlan(g: Garden, plan: Plan, allowDefaultPartition = false): bo
     if (f.locked) continue;
     const p = policyFor(g, f);
     if (p.role !== 'breed' || p.template === 'storage' || p.mix) continue;
+    if (allowsPartitionedMix(f, p)) {
+      const touchedInField = [...touched].some((k) => {
+        const pt = parseKey(k);
+        return pt !== null && inField(f, pt.x, pt.y);
+      });
+      if (strictFullLayout || touchedInField || validateFieldPartitionedMix(f, g.layout).ok) {
+        const check = validateFieldPartitionedMix(f, plan.layout, plan.groups);
+        if (!check.ok) return false;
+      }
+      continue;
+    }
     const lockedSpecies = new Set<string>();
     const species = new Set<string>();
     for (const [k, pl] of Object.entries(plan.layout)) {
@@ -4035,6 +4274,7 @@ function hardValidPlan(g: Garden, plan: Plan, allowDefaultPartition = false): bo
     }
   }
   const usedCoords = new Set<string>();
+  const fieldSpecies = new Map<string, Set<string>>();
   const fieldRecipes = new Map<string, Set<string>>();
   const rawLimit = g.rules.limit;
   const limit =
@@ -4044,41 +4284,35 @@ function hardValidPlan(g: Garden, plan: Plan, allowDefaultPartition = false): bo
         ? Math.max(0, Math.floor(Number(rawLimit)))
         : Number.POSITIVE_INFINITY;
   if (plan.groups.length > limit) return false;
+  const legacyCell = (key: string, plant: Plant): boolean => {
+    if (!isKeptParent(g, plan.layout, plan.phase, touched, key)) return false;
+    const old = g.layout[key];
+    return old !== undefined && old.id === plant.id && old.stage === plant.stage;
+  };
   const recipes = g.recipes ?? [];
   for (const grp of plan.groups) {
-    const pa = parseKey(grp.a);
-    const pb = parseKey(grp.b);
-    const sp = parseKey(grp.space);
-    if (!pa || !pb || !sp || grp.a === grp.b) return false;
     if (usedCoords.has(grp.a) || usedCoords.has(grp.b) || usedCoords.has(grp.space)) return false;
-    const fa = g.fields.find((f) => inField(f, pa.x, pa.y));
-    const fb = g.fields.find((f) => inField(f, pb.x, pb.y));
-    const fs = g.fields.find((f) => inField(f, sp.x, sp.y));
-    if (!fa || !fb || !fs || fa.id !== fb.id || fa.id !== fs.id) return false;
     const plantA = plan.layout[grp.a];
     const plantB = plan.layout[grp.b];
     if (!plantA || !plantB) return false;
-    if (!currentParentStage(g.rules, plantA.stage) || !currentParentStage(g.rules, plantB.stage)) {
-      return false;
-    }
-    if (plan.layout[grp.space] !== undefined || g.locks.includes(grp.space)) return false;
-    const p = policyFor(g, fa);
-    const code = fieldCode(g, fa);
-    const skipBlank = allowDefaultPartition && !hasExplicitSpeciesScope(fa, p) && !hasHardPolicy(p);
-    if (!unchangedExisting(grp.a, plantA) && !hardPlantCellAllowed(g, fa, p, pa.x, pa.y, plantA.id, allowDefaultPartition)) return false;
-    if (!unchangedExisting(grp.b, plantB) && !hardPlantCellAllowed(g, fa, p, pb.x, pb.y, plantB.id, allowDefaultPartition)) return false;
-    if (!spaceCellAllows(g, fa, p, code, sp.x, sp.y, skipBlank)) return false;
-    const legacyPair = unchangedExisting(grp.a, plantA) && unchangedExisting(grp.b, plantB);
-    const strictRows = requiresStrictRows(g, fa, p);
-    if (strictRows && (strictFullLayout || !legacyPair)) {
-      if (!horizontalPair(grp.a, grp.b)) return false;
-    } else if (!neighbors(g, grp.a, grp.b)) {
-      return false;
-    }
-    if (!neighbors(g, grp.space, grp.a) || !neighbors(g, grp.space, grp.b)) return false;
-    if (g.tiles[grp.space] === 'road' || g.tiles[grp.space] === 'block' || g.tiles[grp.space] === 'off') {
-      return false;
-    }
+    const resolved = resolveGroupContexts(g, grp);
+    if (!resolved.ok) return false;
+    const cells = resolved.cells;
+    const legacyA = legacyCell(grp.a, plantA);
+    const legacyB = legacyCell(grp.b, plantB);
+    const keptGroup = isKeptGroup(g, plan.layout, plan.phase, touched, grp);
+    const strictRows = groupRequiresStrictRows(g, cells);
+    const checked = checkGroupHard(g, grp, {
+      layout: plan.layout,
+      allowDefaultPartition,
+      legacyA,
+      legacyB,
+      requireHorizontal: strictRows && (strictFullLayout || !keptGroup),
+      skipSpaceBlank: skipSpaceBlankFor(allowDefaultPartition, cells.space),
+      forbidLockedField: !keptGroup,
+      checkIsolation: true,
+    });
+    if (!checked.ok) return false;
     const recipe = recipeKey(plantA.id, plantB.id, grp.child);
     const known = recipes.some(
       (r) =>
@@ -4089,15 +4323,20 @@ function hardValidPlan(g: Garden, plan: Plan, allowDefaultPartition = false): bo
         recipeKey(r.a, r.b, r.child) === recipe,
     );
     if (!known) return false;
-    if (p.maxTasks !== null && p.maxTasks !== undefined) {
-      let set = fieldRecipes.get(fa.id);
-      if (!set) {
-        set = new Set<string>();
-        fieldRecipes.set(fa.id, set);
-      }
-      set.add(recipe);
-      if (set.size > p.maxTasks) return false;
-    }
+    const taskSpecies = speciesOf(plantA.id);
+    const policyFail = checkGroupFieldPolicies(
+      g,
+      plan.layout,
+      cells,
+      grp,
+      taskSpecies,
+      recipe,
+      fieldSpecies,
+      fieldRecipes,
+      { keptGroup, legacyCell },
+    );
+    if (policyFail) return false;
+    recordGroupFieldPolicies(cells, taskSpecies, recipe, fieldSpecies, fieldRecipes);
     usedCoords.add(grp.a);
     usedCoords.add(grp.b);
     usedCoords.add(grp.space);
@@ -4115,12 +4354,12 @@ function hardValidPlan(g: Garden, plan: Plan, allowDefaultPartition = false): bo
   return true;
 }
 
-function evaluatePlanLayers(
+function evaluatePlanLayersWithGroups(
   g: Garden,
   plan: Plan,
   phase: Phase,
   deps: DepGraph,
-): PlanLayers {
+): { layers: PlanLayers; cur: Group[]; pend: Group[] } {
   const draft: Garden = { ...g, layout: plan.layout };
   const groups = currentGroups(draft);
   const pending = pendingGroups(draft, groups);
@@ -4215,12 +4454,25 @@ function evaluatePlanLayers(
   }
   const cost = phase === 'daily' ? [-adjustmentsOf(plan)] : [];
   return {
-    progress: [gold.size, purple.size, pre.size, blue.size],
-    opportunity: [groups.length, pending.length, spaces.size],
-    utility: [-unused, -isolated, -repeatGroups, Math.max(0, freeSpace)],
-    structure: [-speciesChanges, -taskChanges],
-    cost,
+    layers: {
+      progress: [gold.size, purple.size, pre.size, blue.size],
+      opportunity: [groups.length, pending.length, spaces.size],
+      utility: [-unused, -isolated, -repeatGroups, Math.max(0, freeSpace)],
+      structure: [-speciesChanges, -taskChanges],
+      cost,
+    },
+    cur: groups,
+    pend: pending,
   };
+}
+
+function evaluatePlanLayers(
+  g: Garden,
+  plan: Plan,
+  phase: Phase,
+  deps: DepGraph,
+): PlanLayers {
+  return evaluatePlanLayersWithGroups(g, plan, phase, deps).layers;
 }
 
 function planSignature(plan: Plan): string {
@@ -4247,8 +4499,142 @@ function dedupePlans(plans: Plan[]): Plan[] {
   return out;
 }
 
+const MAX_PLAN_CACHE = 16;
+const planCache = new Map<string, Plan[]>();
+
+/** 清空规划结果 LRU 缓存（供冷启动测试与缓存失效测试使用）。 */
+export function clearPlanCache(): void {
+  planCache.clear();
+}
+
+function clonePlansDeep(plans: readonly Plan[]): Plan[] {
+  return plans.map((p) => clonePlanWithName(p, p.name));
+}
+
+function serializePolicy(p: Policy | undefined): string {
+  if (p === undefined) return 'U';
+  return JSON.stringify({
+    preferred: p.preferred,
+    allowed: p.allowed,
+    mix: p.mix,
+    role: p.role,
+    maxTasks: p.maxTasks,
+    template: p.template,
+    purposeLocked: p.purposeLocked,
+    gap: p.gap,
+  });
+}
+
+/**
+ * 全状态规范指纹：覆盖影响规划结果的全部输入维度，
+ * 严禁仅依据日期或总库存量复用缓存。
+ */
+function planCacheKey(ng: Garden, phase: Phase): string {
+  const fieldsPart = ng.fields
+    .map(
+      (f) =>
+        `${f.id}|${f.name}|${f.x},${f.y},${f.w},${f.h}|${f.locked ? 1 : 0}|${f.boundary ?? ''}|${serializePolicy(f.policy)}`,
+    )
+    .join(';');
+  const tilesPart = Object.keys(ng.tiles)
+    .sort()
+    .map((k) => `${k}:${ng.tiles[k]}`)
+    .join(';');
+  const locksPart = [...ng.locks].sort().join(';');
+  const layoutPart = Object.keys(ng.layout)
+    .sort()
+    .map((k) => {
+      const pl = ng.layout[k];
+      return pl ? `${k}:${pl.id}:${pl.stage}` : '';
+    })
+    .join(';');
+  const stockPart = Object.keys(ng.stock)
+    .sort()
+    .map((id) => {
+      const r = ng.stock[id];
+      if (!r) return '';
+      const s = safeCount(r.seed);
+      const sl = safeCount(r.seedling);
+      const b = safeCount(r.bud);
+      const p = safeCount(r.plant);
+      if (s === 0 && sl === 0 && b === 0 && p === 0) return '';
+      return `${id}:${s},${sl},${b},${p}`;
+    })
+    .filter(Boolean)
+    .join(';');
+  const albumPart = [...ng.album].sort().join(';');
+  const targetsPart = [...(ng.targets ?? [])].sort().join(';');
+  const recipesPart = (ng.recipes ?? [])
+    .map((r) => `${r.a}|${r.b}|${r.child}|${r.enabled ? 1 : 0}|${r.status}`)
+    .sort()
+    .join(';');
+  const confirmedPart = (ng.confirmedGroups ?? [])
+    .map((grp) => `${grp.a}|${grp.b}|${grp.space}|${grp.child}`)
+    .sort()
+    .join(';');
+  const r = ng.rules;
+  const rulesPart = JSON.stringify({
+    diagonal: r.diagonal,
+    distance: r.distance,
+    spawn: r.spawn,
+    eligible: [...r.eligible].sort(),
+    limit: r.limit,
+    isolate: r.isolate,
+    community: r.community,
+    budEligible: Boolean(r.budEligible),
+    dailyCaps: r.dailyCaps ?? null,
+  });
+  return [
+    phase,
+    ng.mode,
+    ng.target ?? '',
+    targetsPart,
+    ng.goalGroups ?? '',
+    ng.budget === null ? 'N' : String(ng.budget),
+    ng.formation ?? 'optimal',
+    rulesPart,
+    fieldsPart,
+    tilesPart,
+    locksPart,
+    layoutPart,
+    stockPart,
+    albumPart,
+    recipesPart,
+    confirmedPart,
+  ].join('\n##\n');
+}
+
+function getCachedPlans(key: string): Plan[] | null {
+  const hit = planCache.get(key);
+  if (!hit) return null;
+  // LRU 刷新
+  planCache.delete(key);
+  planCache.set(key, hit);
+  return clonePlansDeep(hit);
+}
+
+function storeCachedPlans(key: string, plans: readonly Plan[]): Plan[] {
+  const stored = clonePlansDeep(plans);
+  if (planCache.has(key)) planCache.delete(key);
+  planCache.set(key, stored);
+  if (planCache.size > MAX_PLAN_CACHE) {
+    const oldest = planCache.keys().next().value;
+    if (oldest !== undefined) planCache.delete(oldest);
+  }
+  return clonePlansDeep(stored);
+}
+
 export function planGarden(g: Garden, phase: Phase): Plan[] {
   const ng = normalizeGardenV2(g);
+  const cacheKey = planCacheKey(ng, phase);
+  const cached = getCachedPlans(cacheKey);
+  if (cached) return cached;
+
+  const result = computePlanGardenUncached(ng, phase);
+  return storeCachedPlans(cacheKey, result);
+}
+
+function computePlanGardenUncached(ng: Garden, phase: Phase): Plan[] {
   const deps = buildDeps(usableRecipes(ng), ng.album);
   if (phase === 'initial') {
     const targetFormation = ng.formation ?? 'optimal';
@@ -4259,71 +4645,152 @@ export function planGarden(g: Garden, phase: Phase): Plan[] {
     const specs = buildFieldSpecs(ng, ctx, skipTypicalBlank);
     const raw: Plan[] = [];
 
+    const materializedPlans = new Set<Plan>();
+    const validatedPlans = new Set<Plan>();
     // 新多阵型多花系初始规划（支持 optimal / rows / channels / checker / dense，剥离终产物紫/金花）。
     if (specs.length > 0 && allowDynamic) {
       const stock = initialCandidateStock(ng);
-      const mf = planMultiFieldInitial(ng, specs, stock, recipesForPlan, targetFormation);
-      const layout: Layout = {};
-      for (const [k, pl] of Object.entries(mf.layout)) {
-        if (lockedCoord(ctx, k)) continue;
-        if (pl.stage !== 'plant' && pl.stage !== 'bud') continue;
-        layout[k] = { id: pl.id, stage: pl.stage };
-      }
-      for (const [k, pl] of Object.entries(ng.layout)) {
-        if (lockedCoord(ctx, k)) layout[k] = { ...pl };
-      }
-      fillStorageFields(ng, ctx, layout);
-      const steps = buildInitialSteps(ng, layout);
-      const warnings: string[] = [];
-      const termCount = mf.excluded
-        .filter((e) => e.reason === 'terminal')
-        .reduce((sum, e) => sum + e.qty, 0);
-      if (termCount > 0) warnings.push(`已将 ${termCount} 株终点紫/金花单独列出，不放入当前繁育田`);
-      if (mf.isolatedCoords.length > 0) {
-        warnings.push(`已将 ${mf.isolatedCoords.length} 株未配对落单花隔离安置，不占用杂交出苗位`);
-      }
-      const planCandidate: Plan = {
-        name: initialPlanName('recommended'),
-        layout,
-        groups: [],
-        steps,
-        warnings,
-        phase: 'initial',
-        formation: mf.formation,
-        excluded: mf.excluded,
-        isolatedCoords: mf.isolatedCoords,
-        summary: mf.summary,
-      };
-      raw.push(planCandidate);
-
-      // 若用户选了 optimal，再生成 rows（整齐）与 dense（高密）作为对照候选。
-      if (targetFormation === 'optimal') {
-        for (const altFm of ['dense', 'channels', 'checker', 'rows'] as const) {
-          const altMf = planMultiFieldInitial(ng, specs, stock, recipesForPlan, altFm);
-          const altLayout: Layout = {};
-          for (const [k, pl] of Object.entries(altMf.layout)) {
-            if (lockedCoord(ctx, k)) continue;
-            if (pl.stage !== 'plant' && pl.stage !== 'bud') continue;
-            altLayout[k] = { id: pl.id, stage: pl.stage };
-          }
-          for (const [k, pl] of Object.entries(ng.layout)) {
-            if (lockedCoord(ctx, k)) altLayout[k] = { ...pl };
-          }
-          fillStorageFields(ng, ctx, altLayout);
-          const altSteps = buildInitialSteps(ng, altLayout);
-          raw.push({
-            name: '',
-            layout: altLayout,
-            groups: [],
-            steps: altSteps,
-            warnings: [...warnings],
-            phase: 'initial',
-            formation: altMf.formation,
-            excluded: altMf.excluded,
-            isolatedCoords: altMf.isolatedCoords,
-            summary: altMf.summary,
-          });
+      const materializeCandidate = (mf: MultiFieldResult, fmLabel: Formation, name: string): Plan => {
+        const breedingLayout: Layout = {};
+        for (const [k, pl] of Object.entries(mf.layout)) {
+          if (lockedCoord(ctx, k)) continue;
+          if (pl.stage !== 'plant' && pl.stage !== 'bud') continue;
+          breedingLayout[k] = { id: pl.id, stage: pl.stage };
         }
+        for (const [k, pl] of Object.entries(ng.layout)) {
+          if (lockedCoord(ctx, k)) breedingLayout[k] = { ...pl };
+        }
+        const breedingDraft: Garden = { ...ng, layout: breedingLayout };
+        const baseCur = currentGroups(breedingDraft);
+        const basePend = pendingGroups(breedingDraft, baseCur);
+        const baseShell: Plan = {
+          name,
+          layout: breedingLayout,
+          groups: [],
+          steps: buildInitialSteps(ng, breedingLayout),
+          warnings: [],
+          phase: 'initial',
+          formation: fmLabel,
+          isolatedCoords: mf.isolatedCoords,
+          summary: { ...mf.summary, formation: fmLabel },
+        };
+        const baseGroups = selectValidPlanGroups(ng, baseShell, baseCur, allowDynamic);
+        baseShell.groups = baseGroups;
+
+        const buildFinal = (layoutInput: Layout, prodAdded: number, cachedCur?: Group[]): Plan => {
+          const layout = cloneLayout(layoutInput);
+          const beforeStorageCount = Object.keys(layout).length;
+          fillStorageFields(ng, ctx, layout);
+          const storageChanged = Object.keys(layout).length !== beforeStorageCount;
+          const steps = buildInitialSteps(ng, layout);
+          const excluded = computePlanExcluded(ng, layout, recipesForPlan);
+          const warnings: string[] = [];
+          const termCount = excluded
+            .filter((e) => e.reason === 'terminal')
+            .reduce((sum, e) => sum + e.qty, 0);
+          if (termCount > 0) warnings.push(`仍有 ${termCount} 株终点紫/金花留在背包，可摆去景观区或留作备用`);
+          if (prodAdded > 0) warnings.push(`已在不干扰繁育的前提下，动态补种 ${prodAdded} 株普通/闲置花株`);
+          if (mf.isolatedCoords.length > 0) {
+            warnings.push(`已将 ${mf.isolatedCoords.length} 株未配对落单花隔离安置，不占用杂交出苗位`);
+          }
+          const planOut: Plan = {
+            name,
+            layout,
+            groups: [],
+            steps,
+            warnings,
+            phase: 'initial',
+            formation: fmLabel,
+            excluded,
+            isolatedCoords: mf.isolatedCoords,
+            summary: { ...mf.summary, formation: fmLabel },
+          };
+          const grpSource = !storageChanged && cachedCur ? cachedCur : currentGroups({ ...ng, layout });
+          planOut.groups = selectValidPlanGroups(ng, planOut, grpSource, allowDynamic);
+          materializedPlans.add(planOut);
+          return planOut;
+        };
+
+        const prodRes = fillProductionLayout(ng, breedingLayout, baseGroups, {
+          phase: 'initial',
+          allowDefaultPartition: allowDynamic,
+          concreteFormation: mf.formation,
+          baseCur,
+          basePend,
+        });
+        if (prodRes.addedCount > 0 && !prodRes.usedFallback) {
+          const enhanced = buildFinal(prodRes.layout, prodRes.addedCount, prodRes.afterCur);
+          if (hardValidPlan(ng, enhanced, allowDynamic) && enhanced.groups.length === baseGroups.length) {
+            validatedPlans.add(enhanced);
+            return enhanced;
+          }
+        }
+        return buildFinal(breedingLayout, 0, baseCur);
+      };
+
+      const breedingOnlyShell = (mf: MultiFieldResult, fmLabel: Formation, name: string): Plan => {
+        const breedingLayout: Layout = {};
+        for (const [k, pl] of Object.entries(mf.layout)) {
+          if (lockedCoord(ctx, k)) continue;
+          if (pl.stage !== 'plant' && pl.stage !== 'bud') continue;
+          breedingLayout[k] = { id: pl.id, stage: pl.stage };
+        }
+        for (const [k, pl] of Object.entries(ng.layout)) {
+          if (lockedCoord(ctx, k)) breedingLayout[k] = { ...pl };
+        }
+        const shell: Plan = {
+          name,
+          layout: breedingLayout,
+          groups: [],
+          steps: buildInitialSteps(ng, breedingLayout),
+          warnings: [],
+          phase: 'initial',
+          formation: fmLabel,
+          isolatedCoords: mf.isolatedCoords,
+          summary: { ...mf.summary, formation: fmLabel },
+        };
+        return shell;
+      };
+
+      if (targetFormation === 'optimal') {
+        // 仅运行一次 4 种具体阵型，按统一评分选出最优作为 optimal 主推荐；
+        // 仅对去重后的最终入选候选（1~3 案）执行生产填充与完整校验，避免对落选候选重复做重型校验。
+        const concreteResults: MultiFieldResult[] = [];
+        for (const altFm of ['dense', 'channels', 'checker', 'rows'] as const) {
+          concreteResults.push(planMultiFieldInitial(ng, specs, stock, recipesForPlan, altFm));
+        }
+        let bestIdx = 0;
+        for (let i = 1; i < concreteResults.length; i += 1) {
+          if (compareFormationScore(concreteResults[i]!.score, concreteResults[bestIdx]!.score) > 0) {
+            bestIdx = i;
+          }
+        }
+        const rankedMeta = concreteResults.map((mf, i) => {
+          const shell = breedingOnlyShell(mf, i === bestIdx ? 'optimal' : mf.formation, '');
+          const layers = evaluateInitialMaaPetit(ng, shell);
+          const moves = adjustmentsOf(shell);
+          return { i, mf, layers, moves };
+        });
+        const breedIdx = [...rankedMeta].sort(
+          (a, b) => comparePlanLayers(b.layers, a.layers, true) || a.moves - b.moves,
+        )[0]!.i;
+        const leastIdx = [...rankedMeta].sort(
+          (a, b) => a.moves - b.moves || comparePlanLayers(b.layers, a.layers, false),
+        )[0]!.i;
+        const pickOrder = [bestIdx, breedIdx, leastIdx].filter((v, idx, arr) => arr.indexOf(v) === idx);
+        for (const idx of pickOrder) {
+          const mf = concreteResults[idx]!;
+          raw.push(
+            materializeCandidate(
+              mf,
+              idx === bestIdx ? 'optimal' : mf.formation,
+              idx === bestIdx ? initialPlanName('recommended') : '',
+            ),
+          );
+        }
+      } else {
+        const mf = planMultiFieldInitial(ng, specs, stock, recipesForPlan, targetFormation);
+        raw.push(materializeCandidate(mf, mf.formation, initialPlanName('recommended')));
       }
     }
 
@@ -4337,27 +4804,18 @@ export function planGarden(g: Garden, phase: Phase): Plan[] {
         preferCenter: false,
         reuseExisting: true,
       });
+      legacy.excluded = computePlanExcluded(ng, legacy.layout, recipesForPlan);
       raw.push(legacy);
     }
 
-    // 为每个候选填充真实物理有效组（按该田阵型决定是否要求同行左右相邻）。
-    const taskIds = new Set(buildTasks(ng, []).map((t) => t.id));
+    // 为尚未计算的候选填充真实物理有效组（统一复用与 applyPlan 完全一致的跨田与策略校验）。
     for (const cand of raw) {
+      if (materializedPlans.has(cand)) continue;
       const draft: Garden = { ...ng, layout: cand.layout };
-      const ctxDraft = makeCtx(draft);
-      const rawGroups = currentGroups(draft);
-      cand.groups = rawGroups.filter((grp) => {
-        const fa = ctxDraft.fieldAt.get(grp.a);
-        const requireHoriz = fa ? requiresStrictRows(draft, fa.f, fa.p) : true;
-        const skipBlank = allowDynamic && fa !== undefined && !hasExplicitSpeciesScope(fa.f, fa.p) && !hasHardPolicy(fa.p);
-        const spPt = parseKey(grp.space);
-        if (!fa || !spPt) return false;
-        if (!spaceCellAllows(draft, fa.f, fa.p, fa.code, spPt.x, spPt.y, skipBlank)) return false;
-        return hardValidGroup(ctxDraft, grp, taskIds, requireHoriz, skipBlank);
-      });
+      cand.groups = selectValidPlanGroups(ng, cand, currentGroups(draft), allowDynamic);
     }
 
-    let valid = raw.filter((p) => hardValidPlan(ng, p, allowDynamic));
+    let valid = raw.filter((p) => validatedPlans.has(p) || hardValidPlan(ng, p, allowDynamic));
     if (valid.length === 0) {
       // 兜底：若新候选因极特殊策略/锁定未通过，尝试旧候选。
       const legacy = buildInitialPlan(ng, 'recommended', {
@@ -4367,9 +4825,9 @@ export function planGarden(g: Garden, phase: Phase): Plan[] {
         preferCenter: false,
         reuseExisting: true,
       });
+      legacy.excluded = computePlanExcluded(ng, legacy.layout, recipesForPlan);
       const draft: Garden = { ...ng, layout: legacy.layout };
-      const ctxDraft = makeCtx(draft);
-      legacy.groups = currentGroups(draft).filter((grp) => hardValidGroup(ctxDraft, grp, taskIds, true));
+      legacy.groups = selectValidPlanGroups(ng, legacy, currentGroups(draft), allowDynamic);
       if (hardValidPlan(ng, legacy, allowDynamic)) valid = [legacy];
     }
     if (valid.length === 0) {
@@ -4389,16 +4847,17 @@ export function planGarden(g: Garden, phase: Phase): Plan[] {
           }
           fillStorageFields(ng, ctx, layout);
           const draft: Garden = { ...ng, layout };
-          const ctxDraft = makeCtx(draft);
           const p: Plan = {
             name: initialPlanName('recommended'),
             layout,
-            groups: currentGroups(draft).filter((grp) => hardValidGroup(ctxDraft, grp, taskIds, false, allowDynamic)),
+            groups: [],
             steps: buildInitialSteps(ng, layout),
             warnings: [],
             phase: 'initial',
             formation: targetFormation,
+            excluded: computePlanExcluded(ng, layout, recipesForPlan),
           };
+          p.groups = selectValidPlanGroups(ng, p, currentGroups(draft), allowDynamic);
           if (hardValidPlan(ng, p, allowDynamic)) valid.push(p);
         }
       }
@@ -4433,14 +4892,30 @@ export function planGarden(g: Garden, phase: Phase): Plan[] {
       finalize(byLeast, initialPlanName('least')),
     ]);
   }
-  const rec = buildDailyPlan(ng, 'recommended', { allowAdjust: true, pending: true, maxPending: 6 });
-  const breed = buildDailyPlan(ng, 'breed', { allowAdjust: true, pending: true, maxPending: 8 });
-  const least = buildDailyPlan(ng, 'least', { allowAdjust: false, pending: true, maxPending: 6 });
-  const raw = [rec, breed, least];
-  const valid = raw.filter((p) => hardValidPlan(ng, p));
+  const allTasksRaw = buildTasks(ng, []);
+  const rawCurrent = currentGroups(ng);
+  const rawPending = pendingGroups(ng, rawCurrent);
+  const precomputed: DailyPrecomputed = { allTasksRaw, rawCurrent, rawPending };
+
+  const recRes = buildDailyPlanInternal(ng, 'recommended', { allowAdjust: true, pending: true, maxPending: 6 }, precomputed);
+  const rec = recRes.plan;
+  // 若未触及 maxPending=6 上限，breed (maxPending=8) 与 rec 数学等价，直接复用。
+  const breed = recRes.hitPendingCap
+    ? buildDailyPlanInternal(ng, 'breed', { allowAdjust: true, pending: true, maxPending: 8 }, precomputed).plan
+    : rec;
+  // 若 rec 本身无任何搬动或回收，least (allowAdjust=false) 与 rec 数学等价，直接复用。
+  const least = recRes.hadAdjustments
+    ? buildDailyPlanInternal(ng, 'least', { allowAdjust: false, pending: true, maxPending: 6 }, precomputed).plan
+    : rec;
+
+  const uniqueRaw = dedupePlans([rec, breed, least]);
+  const valid = uniqueRaw.filter((p) => hardValidPlan(ng, p));
   if (valid.length === 0) throw new Error('没有可行的繁育布局方案');
-  const pool = valid;
-  const evaluated = pool.map((plan) => ({ plan, layers: evaluatePlanLayers(ng, plan, 'daily', deps) }));
+
+  const evaluated = valid.map((plan) => {
+    const ev = evaluatePlanLayersWithGroups(ng, plan, 'daily', deps);
+    return { plan, layers: ev.layers, cur: ev.cur, pend: ev.pend };
+  });
   let bestEntry = evaluated[0];
   if (bestEntry) {
     for (const e of evaluated.slice(1)) {
@@ -4466,9 +4941,53 @@ export function planGarden(g: Garden, phase: Phase): Plan[] {
   const recommended = bestEntry ? bestEntry.plan : rec;
   const breedPlan = oppEntry ? oppEntry.plan : breed;
   const leastPlan = leastEntry ? leastEntry.plan : least;
+  const evalByPlan = new Map(evaluated.map((e) => [e.plan, e] as const));
+  const baseRuleViolationKeys = new Set(
+    recipeRuleViolationsFromGroups(ng.layout, rawCurrent, rawPending).map((item) => item.key),
+  );
+  const recipesDaily = usableRecipes(ng);
+  const finalizedCache = new Map<Plan, Plan>();
+
+  const finalizeDaily = (base: Plan, name: string): Plan => {
+    const prev = finalizedCache.get(base);
+    if (prev) return clonePlanWithName(prev, name);
+    const safeBase = clonePlanWithName(base, name);
+    const ev = evalByPlan.get(base);
+    const prodRes = fillProductionLayout(ng, safeBase.layout, safeBase.groups, {
+      phase: 'daily',
+      allowDefaultPartition: false,
+      baseRuleViolationKeys,
+      ...(ev ? { baseCur: ev.cur, basePend: ev.pend } : {}),
+    });
+    if (prodRes.addedCount <= 0 || prodRes.usedFallback) {
+      safeBase.excluded = computePlanExcluded(ng, safeBase.layout, recipesDaily);
+      finalizedCache.set(base, safeBase);
+      return safeBase;
+    }
+    const candidate: Plan = {
+      ...safeBase,
+      layout: prodRes.layout,
+      steps: [...safeBase.steps, ...prodRes.addedSteps],
+      warnings: [
+        ...safeBase.warnings,
+        `已利用安全空位动态补种 ${prodRes.addedCount} 株普通/闲置花株（0 搬动）`,
+      ],
+    };
+    const nextCur = prodRes.afterCur ?? currentGroups({ ...ng, layout: candidate.layout });
+    candidate.groups = selectValidPlanGroups(ng, candidate, nextCur, false);
+    candidate.excluded = computePlanExcluded(ng, candidate.layout, recipesDaily);
+    if (candidate.groups.length >= safeBase.groups.length && hardValidPlan(ng, candidate, false)) {
+      finalizedCache.set(base, candidate);
+      return candidate;
+    }
+    safeBase.excluded = computePlanExcluded(ng, safeBase.layout, recipesDaily);
+    finalizedCache.set(base, safeBase);
+    return safeBase;
+  };
+
   return dedupePlans([
-    clonePlanWithName(recommended, dailyPlanName('recommended')),
-    clonePlanWithName(breedPlan, dailyPlanName('breed')),
-    clonePlanWithName(leastPlan, dailyPlanName('least')),
+    finalizeDaily(recommended, dailyPlanName('recommended')),
+    finalizeDaily(breedPlan, dailyPlanName('breed')),
+    finalizeDaily(leastPlan, dailyPlanName('least')),
   ]);
 }

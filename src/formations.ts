@@ -203,15 +203,58 @@ export function buildPrereqTargets(recipes: readonly Recipe[], album: ReadonlySe
   return prereqs;
 }
 
+function recipeKeyOf(r: Recipe): string {
+  const [p, q] = r.a <= r.b ? [r.a, r.b] : [r.b, r.a];
+  return `${p}×${q}→${r.child}`;
+}
+
 export function rankSpeciesRecipes(
   recipes: readonly Recipe[],
   album: ReadonlySet<string>,
   prereqs: ReadonlySet<string>,
+  recipeGoals?: ReadonlyMap<string, number>,
 ): Recipe[] {
+  // 统计每个后代可通往的未解锁金花/终点花数量，避免多条同级共享亲本配方中饿死关键主路线。
+  const childrenByParent = new Map<string, string[]>();
+  for (const r of recipes) {
+    for (const p of r.a === r.b ? [r.a] : [r.a, r.b]) {
+      const list = childrenByParent.get(p);
+      if (list) {
+        if (!list.includes(r.child)) list.push(r.child);
+      } else {
+        childrenByParent.set(p, [r.child]);
+      }
+    }
+  }
+  const termGoldReach = new Map<string, { term: number; gold: number }>();
+  const reachOf = (flowerId: string): { term: number; gold: number } => {
+    const cached = termGoldReach.get(flowerId);
+    if (cached) return cached;
+    const seen = new Set<string>([flowerId]);
+    const queue = [flowerId];
+    const terms = new Set<string>();
+    const golds = new Set<string>();
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const next of childrenByParent.get(cur) ?? []) {
+        if (seen.has(next)) continue;
+        seen.add(next);
+        if (!album.has(next) && isTerminalFlower(next)) {
+          terms.add(next);
+          if (quality(next) === 'gold') golds.add(next);
+        }
+        queue.push(next);
+      }
+    }
+    const res = { term: terms.size, gold: golds.size };
+    termGoldReach.set(flowerId, res);
+    return res;
+  };
   const tier = (r: Recipe): number => {
     const term = isTerminalFlower(r.child);
     const unlocked = !album.has(r.child);
     const q = quality(r.child);
+    const goal = recipeGoals?.get(recipeKeyOf(r)) ?? 0;
     if (term && unlocked && q === 'gold') return 100;
     if (term && unlocked && q === 'purple') return 90;
     if (unlocked && prereqs.has(r.child)) return q === 'purple' ? 82 : 76;
@@ -219,6 +262,7 @@ export function rankSpeciesRecipes(
     if (unlocked && q === 'gold') return 64;
     if (unlocked && q === 'purple') return 60;
     if (unlocked) return 52;
+    if (goal > 0) return 50;
     if (term && q === 'gold') return 48;
     if (term && q === 'purple') return 44;
     return 20 + qualityScore(r.child);
@@ -226,6 +270,13 @@ export function rankSpeciesRecipes(
   return [...recipes].sort((x, y) => {
     const d = tier(y) - tier(x);
     if (d !== 0) return d;
+    const rx = reachOf(x.child);
+    const ry = reachOf(y.child);
+    if (ry.gold !== rx.gold) return ry.gold - rx.gold;
+    if (ry.term !== rx.term) return ry.term - rx.term;
+    const gx = recipeGoals?.get(recipeKeyOf(x)) ?? 0;
+    const gy = recipeGoals?.get(recipeKeyOf(y)) ?? 0;
+    if (gy !== gx) return gy - gx;
     const dx = x.a === x.b ? 0 : 1;
     const dy = y.a === y.b ? 0 : 1;
     if (dx !== dy) return dy - dx;
@@ -506,21 +557,28 @@ function recipeMask(grid: SubGrid, formation: Formation): boolean[] {
 }
 
 /** 构造单配方的可用株序列：严格保持成熟株在前、花苞在后。 */
-function buildContinuousTokens(recipe: Recipe, stock: SpeciesStock): { id: string; stage: Stage }[] {
+function buildContinuousTokens(
+  recipe: Recipe,
+  stock: SpeciesStock,
+  maxPairs?: number,
+): { id: string; stage: Stage }[] {
   const a = recipe.a;
   const b = recipe.b;
+  const pairLimit = maxPairs === undefined ? Number.POSITIVE_INFINITY : Math.max(0, Math.floor(maxPairs));
+  if (pairLimit <= 0) return [];
   if (a === b) {
     const out: { id: string; stage: Stage }[] = [];
     const amt = stock.get(a);
     if (!amt) return out;
     const total = amt.plant + amt.bud;
     if (total < 2) return out;
-    const plants = amt.plant;
-    const buds = amt.bud;
+    const takeTotal = Number.isFinite(pairLimit) ? Math.min(total, pairLimit * 2 + 1) : total;
+    const plants = Math.min(amt.plant, takeTotal);
+    const buds = Math.min(amt.bud, takeTotal - plants);
     for (let i = 0; i < plants; i += 1) out.push({ id: a, stage: 'plant' });
     for (let i = 0; i < buds; i += 1) out.push({ id: a, stage: 'bud' });
-    amt.plant = 0;
-    amt.bud = 0;
+    amt.plant -= plants;
+    amt.bud -= buds;
     return out;
   }
 
@@ -530,7 +588,7 @@ function buildContinuousTokens(recipe: Recipe, stock: SpeciesStock): { id: strin
 
   const out: { id: string; stage: Stage }[] = [];
   // 先用成熟株成对严格交替 ABABAB...
-  const mPairs = Math.min(amtA.plant, amtB.plant);
+  const mPairs = Math.min(amtA.plant, amtB.plant, pairLimit);
   for (let i = 0; i < mPairs; i += 1) {
     out.push({ id: a, stage: 'plant' }, { id: b, stage: 'plant' });
   }
@@ -545,15 +603,15 @@ function buildContinuousTokens(recipe: Recipe, stock: SpeciesStock): { id: strin
   for (let i = 0; i < amtB.plant; i += 1) remB.push('plant');
   for (let i = 0; i < amtB.bud; i += 1) remB.push('bud');
 
-  const fPairs = Math.min(remA.length, remB.length);
+  const fPairs = Math.min(remA.length, remB.length, Math.max(0, pairLimit - mPairs));
   for (let i = 0; i < fPairs; i += 1) {
     out.push({ id: a, stage: remA[i]! }, { id: b, stage: remB[i]! });
   }
   let usedA = fPairs;
   let usedB = fPairs;
 
-  // 整段连续不切碎：多的一方最多在最末尾多放 1 株形成 ABABABA（不拆成 ABA·ABA）。
-  if (out.length >= 2) {
+  // 整段连续不切碎：仅在不限制配额时于最末尾多放 1 株形成 ABABABA。
+  if (out.length >= 2 && !Number.isFinite(pairLimit)) {
     const lastId = out[out.length - 1]!.id;
     if (lastId === b && usedA < remA.length) {
       out.push({ id: a, stage: remA[usedA]! });
@@ -583,6 +641,7 @@ function solveRowsCells(
   rankedRecipes: readonly Recipe[],
   album: ReadonlySet<string>,
   prereqs: ReadonlySet<string>,
+  recipeGoals?: ReadonlyMap<string, number>,
 ): { cells: (Plant | null)[]; score: FormationScore; remaining: SpeciesStock } {
   const { w, h, blocked } = grid;
   const cells = new Array<Plant | null>(w * h).fill(null);
@@ -613,11 +672,38 @@ function solveRowsCells(
     };
   }
 
-  // 生成各配方的连续株段（先保留每个高优配方的核心段，再按优先级扩量）。
+  // 两阶段配额：存在共享亲本竞争时优先保住每条未解锁/前置配方，避免单条配方独占。
+  const allocated = allocateRecipeStocks(rankedRecipes, stockInput, album, prereqs, recipeGoals);
+  const sharedParentExists = (() => {
+    const useCount = new Map<string, number>();
+    for (const item of allocated) {
+      const r = item.recipe;
+      useCount.set(r.a, (useCount.get(r.a) ?? 0) + 1);
+      if (r.b !== r.a) useCount.set(r.b, (useCount.get(r.b) ?? 0) + 1);
+    }
+    return [...useCount.values()].some((c) => c > 1);
+  })();
   const segments: { recipe: Recipe; tokens: { id: string; stage: Stage }[] }[] = [];
-  for (const recipe of rankedRecipes) {
-    const tokens = buildContinuousTokens(recipe, stock);
-    if (tokens.length >= 2) segments.push({ recipe, tokens });
+  if (sharedParentExists) {
+    for (const item of allocated) {
+      const tokens = buildContinuousTokens(item.recipe, stock, item.pairs);
+      if (tokens.length >= 2) segments.push({ recipe: item.recipe, tokens });
+    }
+    // 把真正未分配完的富余（如果有）补回同色连续段（不跨配方偷亲本）。
+    for (const seg of segments) {
+      if (seg.recipe.a !== seg.recipe.b) continue;
+      const amt = stock.get(seg.recipe.a);
+      if (!amt || amt.plant + amt.bud <= 0) continue;
+      for (let i = 0; i < amt.plant; i += 1) seg.tokens.push({ id: seg.recipe.a, stage: 'plant' });
+      for (let i = 0; i < amt.bud; i += 1) seg.tokens.push({ id: seg.recipe.a, stage: 'bud' });
+      amt.plant = 0;
+      amt.bud = 0;
+    }
+  } else {
+    for (const recipe of rankedRecipes) {
+      const tokens = buildContinuousTokens(recipe, stock);
+      if (tokens.length >= 2) segments.push({ recipe, tokens });
+    }
   }
 
   let runIdx = 0;
@@ -1220,14 +1306,97 @@ function instantiatePairGrid(
   stock: SpeciesStock,
   target: (Plant | null)[],
 ): void {
-  const { w, h } = grid;
+  const { w, h, blocked, openGrass } = grid;
   const self = recipe.a === recipe.b;
   const order: number[] = [];
   for (let i = 0; i < w * h; i += 1) {
     if (encoded[i]! > 0) order.push(i);
   }
-  // 按行主序连续填充（先成熟花株、再紧邻排入同类花苞），保证同配方花苞彼此相邻形成待成熟组。
   order.sort((a, b) => a - b);
+
+  const amtA = stock.get(recipe.a);
+  const amtB = self ? amtA : stock.get(recipe.b);
+  const hasMixedStages =
+    ((amtA?.plant ?? 0) > 0 && (amtA?.bud ?? 0) > 0) ||
+    (!self && (amtB?.plant ?? 0) > 0 && (amtB?.bud ?? 0) > 0) ||
+    (!self && ((amtA?.plant ?? 0) > 0 && (amtB?.bud ?? 0) > 0)) ||
+    (!self && ((amtB?.plant ?? 0) > 0 && (amtA?.bud ?? 0) > 0));
+
+  // 混装花株+花苞时，先将成熟亲本成对落到拥有共同空出苗位的相邻格，避免花苞堵住唯一成熟组的共同空位。
+  if (hasMixedStages && order.length >= 2) {
+    const emptySpawnCount = (idxA: number, idxB: number): number => {
+      const ra = Math.floor(idxA / w);
+      const ca = idxA % w;
+      const rb = Math.floor(idxB / w);
+      const cb = idxB % w;
+      let count = 0;
+      for (let r = Math.max(0, Math.min(ra, rb) - 1); r <= Math.min(h - 1, Math.max(ra, rb) + 1); r += 1) {
+        for (let c = Math.max(0, Math.min(ca, cb) - 1); c <= Math.min(w - 1, Math.max(ca, cb) + 1); c += 1) {
+          const s = r * w + c;
+          if (s === idxA || s === idxB) continue;
+          if (blocked[s] || encoded[s] !== 0) continue;
+          if (Math.max(Math.abs(r - ra), Math.abs(c - ca)) <= 1 && Math.max(Math.abs(r - rb), Math.abs(c - cb)) <= 1) {
+            count += 1;
+          }
+        }
+      }
+      if (count === 0 && openGrass) {
+        const edgeA = ra === 0 || ra === h - 1 || ca === 0 || ca === w - 1;
+        const edgeB = rb === 0 || rb === h - 1 || cb === 0 || cb === w - 1;
+        if (edgeA && edgeB) count = 1;
+      }
+      return count;
+    };
+
+    const assigned = new Uint8Array(w * h);
+    const pairCandidates: Array<{ a: number; b: number; spawns: number }> = [];
+    for (const idxA of order) {
+      if (encoded[idxA] !== 1) continue;
+      const ra = Math.floor(idxA / w);
+      const ca = idxA % w;
+      for (const [dc, dr] of ALL_DIRS) {
+        const nb = ca + dc;
+        const nr = ra + dr;
+        if (nb < 0 || nb >= w || nr < 0 || nr >= h) continue;
+        const idxB = nr * w + nb;
+        if (self) {
+          if (idxB <= idxA || encoded[idxB] !== 1) continue;
+        } else if (encoded[idxB] !== 2) {
+          continue;
+        }
+        const spawns = emptySpawnCount(idxA, idxB);
+        if (spawns > 0) pairCandidates.push({ a: idxA, b: idxB, spawns });
+      }
+    }
+    pairCandidates.sort((x, y) => y.spawns - x.spawns || x.a - y.a || x.b - y.b);
+
+    for (const cand of pairCandidates) {
+      if (assigned[cand.a] || assigned[cand.b]) continue;
+      const canMature = self
+        ? (stock.get(recipe.a)?.plant ?? 0) >= 2
+        : (stock.get(recipe.a)?.plant ?? 0) >= 1 && (stock.get(recipe.b)?.plant ?? 0) >= 1;
+      if (!canMature) break;
+      const stA = takeStage(stock, recipe.a, true);
+      const stB = takeStage(stock, self ? recipe.a : recipe.b, true);
+      if (!stA || !stB) break;
+      target[cand.a] = { id: recipe.a, stage: stA };
+      target[cand.b] = { id: self ? recipe.a : recipe.b, stage: stB };
+      assigned[cand.a] = 1;
+      assigned[cand.b] = 1;
+    }
+
+    for (const idx of order) {
+      if (assigned[idx]) continue;
+      const v = encoded[idx]!;
+      const id = v === 1 || self ? recipe.a : recipe.b;
+      const stage = takeStage(stock, id, true);
+      if (!stage) continue;
+      target[idx] = { id, stage };
+    }
+    return;
+  }
+
+  // 单阶段时保持原有行主序连续填充。
   for (const idx of order) {
     const v = encoded[idx]!;
     const id = v === 1 || self ? recipe.a : recipe.b;
@@ -1237,44 +1406,118 @@ function instantiatePairGrid(
   }
 }
 
-/** 计算给定配方列表在当前库存下可激活的配方清单及需求预估。 */
-function activeRecipesForStock(
+export type AllocatedRecipe = {
+  recipe: Recipe;
+  pairs: number;
+  weight: number;
+  maxA: number;
+  maxB: number;
+};
+
+/**
+ * 两阶段共享亲本配额分配（导出供需求估计与排阵共用）：
+ * - Pass 1a：优先保住每条未解锁/前置/goal>0 的可行配方至少 1 组，避免共享亲本被单条配方饿死。
+ * - Pass 1b：按 goalGroups（或默认优先级）均衡推进各配方目标组数（同级共享亲本轮询分配）。
+ * - Pass 2：剩余可配对库存全部继续扩量，保持图鉴完成仍充分利用土地的既有契约。
+ */
+export function allocateRecipeStocks(
   rankedRecipes: readonly Recipe[],
   stock: SpeciesStock,
-): { recipe: Recipe; pairs: number; weight: number }[] {
-  const out: { recipe: Recipe; pairs: number; weight: number }[] = [];
+  album: ReadonlySet<string>,
+  prereqs: ReadonlySet<string>,
+  recipeGoals?: ReadonlyMap<string, number>,
+): AllocatedRecipe[] {
   const sim = cloneStockMap(stock);
-  for (const r of rankedRecipes) {
-    const self = r.a === r.b;
-    if (self) {
-      const n = stockTotal(sim, r.a);
-      if (n < 2) continue;
-      const pairs = Math.floor(n / 2);
-      out.push({ recipe: r, pairs, weight: n });
-      const amt = sim.get(r.a);
-      if (amt) {
-        amt.plant = 0;
-        amt.bud = 0;
+  const pairsAssigned = new Array<number>(rankedRecipes.length).fill(0);
+  const isPriorityRecipe = (r: Recipe): boolean =>
+    !album.has(r.child) || prereqs.has(r.child) || (recipeGoals?.get(recipeKeyOf(r)) ?? 0) > 0;
+  const canTakePair = (r: Recipe): boolean => {
+    if (r.a === r.b) return stockTotal(sim, r.a) >= 2;
+    return stockTotal(sim, r.a) >= 1 && stockTotal(sim, r.b) >= 1;
+  };
+  const deductOne = (id: string, cnt: number): void => {
+    const amt = sim.get(id);
+    if (!amt || cnt <= 0) return;
+    const tp = Math.min(amt.plant, cnt);
+    amt.plant -= tp;
+    const tb = Math.min(amt.bud, cnt - tp);
+    amt.bud -= tb;
+  };
+  const takePair = (idx: number): boolean => {
+    const r = rankedRecipes[idx]!;
+    if (!canTakePair(r)) return false;
+    if (r.a === r.b) deductOne(r.a, 2);
+    else {
+      deductOne(r.a, 1);
+      deductOne(r.b, 1);
+    }
+    pairsAssigned[idx] = (pairsAssigned[idx] ?? 0) + 1;
+    return true;
+  };
+
+  // Pass 1a: 共享亲本广度保底（每条优先配方至少 1 组）。
+  for (let i = 0; i < rankedRecipes.length; i += 1) {
+    if (isPriorityRecipe(rankedRecipes[i]!)) takePair(i);
+  }
+
+  // Pass 1b: 若提供 recipeGoals，按轮询方式推进共享亲本优先配方直至各自 goal。
+  const hasGoals = Boolean(recipeGoals && recipeGoals.size > 0);
+  if (hasGoals) {
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (let i = 0; i < rankedRecipes.length; i += 1) {
+        const r = rankedRecipes[i]!;
+        if (!isPriorityRecipe(r)) continue;
+        const goal = recipeGoals?.get(recipeKeyOf(r)) ?? 0;
+        if (goal <= 0 || (pairsAssigned[i] ?? 0) >= goal) continue;
+        if (takePair(i)) progressed = true;
       }
+    }
+  }
+
+  // Pass 2: 余量全额扩量（优先未解锁/前置，再已完成）。
+  for (const priorityOnly of [true, false]) {
+    for (let i = 0; i < rankedRecipes.length; i += 1) {
+      const r = rankedRecipes[i]!;
+      if (priorityOnly && !isPriorityRecipe(r)) continue;
+      while (takePair(i)) {
+        // 持续分配直至该配方无可用余量。
+      }
+    }
+  }
+
+  // 计算每条激活配方的 (maxA, maxB) 硬预算：严禁抢占其它激活配方已分配的共享亲本；
+  // 对于异色配方，仅允许从「真正未被任何配方占用」的多方余量中补充包围株（兼容 1 白百子莲 + 4 蓝百子莲）。
+  const out: AllocatedRecipe[] = [];
+  for (let i = 0; i < rankedRecipes.length; i += 1) {
+    const pairs = pairsAssigned[i] ?? 0;
+    if (pairs <= 0) continue;
+    const r = rankedRecipes[i]!;
+    if (r.a === r.b) {
+      const uncontested = stockTotal(sim, r.a);
+      const maxA = pairs * 2 + uncontested;
+      // 全部未占用自交同色余量只挂给第一条同色自交配方。
+      if (uncontested > 0) deductOne(r.a, uncontested);
+      out.push({ recipe: r, pairs, weight: maxA, maxA, maxB: 0 });
     } else {
-      const na = stockTotal(sim, r.a);
-      const nb = stockTotal(sim, r.b);
-      if (na < 1 || nb < 1) continue;
-      const pairs = Math.min(na, nb);
-      out.push({ recipe: r, pairs, weight: pairs * 2 + (na !== nb ? 1 : 0) });
-      // 只扣 pairs 对，保留剩余给其它共享亲本配方。
-      const deduct = (id: string, cnt: number) => {
-        const amt = sim.get(id);
-        if (!amt) return;
-        let rem = cnt;
-        const tp = Math.min(amt.plant, rem);
-        amt.plant -= tp;
-        rem -= tp;
-        const tb = Math.min(amt.bud, rem);
-        amt.bud -= tb;
-      };
-      deduct(r.a, pairs);
-      deduct(r.b, pairs);
+      let maxA = pairs;
+      let maxB = pairs;
+      const freeA = stockTotal(sim, r.a);
+      const freeB = stockTotal(sim, r.b);
+      if (freeA > 0) {
+        const capA = Math.max(pairs * 2 + 2, Math.ceil(pairs * 2.5));
+        const extraA = Math.min(freeA, Math.max(0, capA - pairs));
+        maxA += extraA;
+        deductOne(r.a, extraA);
+      }
+      if (freeB > 0) {
+        const capB = Math.max(pairs * 2 + 2, Math.ceil(pairs * 2.5));
+        const extraB = Math.min(freeB, Math.max(0, capB - pairs));
+        maxB += extraB;
+        deductOne(r.b, extraB);
+      }
+      out.push({ recipe: r, pairs, weight: maxA + maxB, maxA, maxB });
     }
   }
   return out;
@@ -1288,9 +1531,10 @@ function solve2DCells(
   rankedRecipes: readonly Recipe[],
   album: ReadonlySet<string>,
   prereqs: ReadonlySet<string>,
+  recipeGoals?: ReadonlyMap<string, number>,
 ): { cells: (Plant | null)[]; score: FormationScore; remaining: SpeciesStock } {
   const { w, h, blocked, openGrass } = grid;
-  const active = activeRecipesForStock(rankedRecipes, stockInput);
+  const active = allocateRecipeStocks(rankedRecipes, stockInput, album, prereqs, recipeGoals);
   if (active.length === 0) {
     return {
       cells: new Array<Plant | null>(w * h).fill(null),
@@ -1305,7 +1549,7 @@ function solve2DCells(
     sy: number,
     sw: number,
     sh: number,
-    recipe: Recipe,
+    item: AllocatedRecipe,
     stock: SpeciesStock,
     target: (Plant | null)[],
     isOpenTop: boolean,
@@ -1318,6 +1562,7 @@ function solve2DCells(
     void isOpenLeft;
     void isOpenRight;
     if (sw <= 0 || sh <= 0) return;
+    const recipe = item.recipe;
     const subBlocked = new Array<boolean>(sw * sh).fill(false);
     for (let r = 0; r < sh; r += 1) {
       for (let c = 0; c < sw; c += 1) {
@@ -1336,8 +1581,8 @@ function solve2DCells(
       fieldOffsetY: (grid.fieldOffsetY ?? 0) + sy,
       fieldH: grid.fieldH ?? h,
     };
-    const maxA = stockTotal(stock, recipe.a);
-    const maxB = recipe.a === recipe.b ? 0 : stockTotal(stock, recipe.b);
+    const maxA = Math.min(stockTotal(stock, recipe.a), item.maxA);
+    const maxB = recipe.a === recipe.b ? 0 : Math.min(stockTotal(stock, recipe.b), item.maxB);
     const encoded = solveSingleRecipeGrid(sub, formation, recipe, maxA, maxB, rankedRecipes);
     const subTarget = new Array<Plant | null>(sw * sh).fill(null);
     instantiatePairGrid(sub, encoded, recipe, stock, subTarget);
@@ -1353,7 +1598,7 @@ function solve2DCells(
   if (active.length === 1) {
     const stock = cloneStockMap(stockInput);
     const cells = new Array<Plant | null>(w * h).fill(null);
-    runSubBlock(0, 0, w, h, active[0]!.recipe, stock, cells, openGrass, openGrass, openGrass, openGrass);
+    runSubBlock(0, 0, w, h, active[0]!, stock, cells, openGrass, openGrass, openGrass, openGrass);
     return {
       cells,
       score: evaluateSubGridLayout(grid, cells, rankedRecipes, album, undefined, prereqs),
@@ -1405,9 +1650,9 @@ function solve2DCells(
     for (let i = 0; i < count; i += 1) {
       const len = bands[i]!;
       if (axis === 'h') {
-        runSubBlock(0, offset, w, len, active[i]!.recipe, stock, cells, false, false, false, false);
+        runSubBlock(0, offset, w, len, active[i]!, stock, cells, false, false, false, false);
       } else {
-        runSubBlock(offset, 0, len, h, active[i]!.recipe, stock, cells, false, false, false, false);
+        runSubBlock(offset, 0, len, h, active[i]!, stock, cells, false, false, false, false);
       }
       offset += len + gap;
     }
@@ -1430,9 +1675,9 @@ function solve2DCells(
     for (let i = 0; i < active.length; i += 1) {
       const item = active[i]!;
       const effMax = (() => {
-        const na = stockTotal(stock, item.recipe.a);
+        const na = Math.min(stockTotal(stock, item.recipe.a), item.maxA);
         if (item.recipe.a === item.recipe.b) return na;
-        const nb = stockTotal(stock, item.recipe.b);
+        const nb = Math.min(stockTotal(stock, item.recipe.b), item.maxB);
         if (na <= 0 || nb <= 0) return 0;
         const sc = Math.min(na, nb);
         const ab = Math.max(na, nb);
@@ -1456,7 +1701,7 @@ function solve2DCells(
       const curH = Math.min(shelfH, h - sy);
       const curW = Math.min(wantW, w - sx);
       if (curW < 2 || curH < 2) continue;
-      runSubBlock(sx, sy, curW, curH, item.recipe, stock, cells, false, false, false, false);
+      runSubBlock(sx, sy, curW, curH, item, stock, cells, false, false, false, false);
       // 下一配方留 1 列空隙。
       sx += curW + 1;
       if (sx + 2 > w) {
@@ -1498,7 +1743,7 @@ function solve2DCells(
   {
     const stock = cloneStockMap(stockInput);
     const cells = new Array<Plant | null>(w * h).fill(null);
-    runSubBlock(0, 0, w, h, active[0]!.recipe, stock, cells, openGrass, openGrass, openGrass, openGrass);
+    runSubBlock(0, 0, w, h, active[0]!, stock, cells, openGrass, openGrass, openGrass, openGrass);
     const score = evaluateSubGridLayout(grid, cells, rankedRecipes, album, undefined, prereqs);
     if (!bestScore || compareFormationScore(score, bestScore) > 0) {
       bestScore = score;
@@ -1603,19 +1848,19 @@ export function solveSpeciesFormation(
   stockInput: SpeciesStock,
   speciesRecipes: readonly Recipe[],
   album: ReadonlySet<string>,
-  options?: { placeUnpaired?: boolean },
+  options?: { placeUnpaired?: boolean; recipeGoals?: ReadonlyMap<string, number> },
 ): FormationSolveResult & { remaining: SpeciesStock } {
   const prereqs = buildPrereqTargets(speciesRecipes, album);
-  const ranked = rankSpeciesRecipes(speciesRecipes, album, prereqs);
+  const ranked = rankSpeciesRecipes(speciesRecipes, album, prereqs, options?.recipeGoals);
 
   const runOne = (
     fm: 'rows' | 'channels' | 'checker' | 'dense',
   ): { formation: 'rows' | 'channels' | 'checker' | 'dense'; cells: (Plant | null)[]; score: FormationScore; remaining: SpeciesStock } => {
     if (fm === 'rows') {
-      const res = solveRowsCells(grid, stockInput, ranked, album, prereqs);
+      const res = solveRowsCells(grid, stockInput, ranked, album, prereqs, options?.recipeGoals);
       return { formation: 'rows', ...res };
     }
-    const res = solve2DCells(grid, fm, stockInput, ranked, album, prereqs);
+    const res = solve2DCells(grid, fm, stockInput, ranked, album, prereqs, options?.recipeGoals);
     return { formation: fm, ...res };
   };
 

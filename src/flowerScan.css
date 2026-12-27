@@ -1,0 +1,605 @@
+/* 【识图读取库存】模式一面板（.pfscan-* 前缀隔离） */
+
+.pfscan {
+  background: #FAF7EE;
+  border-radius: 24px;
+  padding: 18px 20px 20px;
+  box-shadow: 0 6px 20px rgba(74, 70, 59, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  color: #38352F;
+}
+
+/* 新手向导内嵌时弱化外层卡片感，避免双层阴影。 */
+.pfow-card > .pfscan {
+  background: #F5F1E4;
+  box-shadow: none;
+  padding: 16px 18px;
+  border-radius: 22px;
+}
+
+.pfscan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.pfscan-heading {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.pfscan-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 14px;
+  background: #2F6B55;
+  color: #F0C654;
+}
+
+.pfscan-heading h2 {
+  margin: 0;
+  font-size: 18px;
+  color: #38352F;
+  letter-spacing: 0.01em;
+}
+
+.pfscan-heading p {
+  margin: 3px 0 0;
+  font-size: 12px;
+  color: #948F7E;
+  font-weight: 600;
+}
+
+.pfscan-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.pfscan-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #EFECE0;
+  color: #6A6658;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.pfscan-state i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #A7A291;
+}
+
+.pfscan-state.is-active {
+  background: #E2F0E6;
+  color: #245C45;
+}
+
+.pfscan-state.is-active i {
+  background: #2E9C6B;
+  box-shadow: 0 0 0 3px rgba(46, 156, 107, 0.16);
+}
+
+.pfscan-state.is-done {
+  background: #FFF1C8;
+  color: #7B5B10;
+}
+
+.pfscan-state.is-done i {
+  background: #E0A925;
+}
+
+.pfscan-state.is-paused {
+  background: #FBEBDD;
+  color: #8A4C21;
+}
+
+.pfscan-state.is-paused i {
+  background: #D9782E;
+}
+
+.pfscan-unavailable {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: #FBEBDD;
+  color: #81471F;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.pfscan-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.06fr) minmax(300px, 0.94fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.pfscan-main,
+.pfscan-side {
+  min-width: 0;
+}
+
+.pfscan-main {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.pfscan-hotkey {
+  background: #EFECE0;
+  border-radius: 16px;
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.pfscan-hotkey-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 800;
+  color: #4A463B;
+}
+
+.pfscan-hotkey-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pfscan .pfscan-hotkey-input {
+  flex: 1 1 180px;
+  max-width: 260px;
+  min-height: 34px;
+  padding: 5px 10px;
+  border-radius: 10px;
+  background: #FFFDF6;
+  color: #38352F;
+  font-size: 13px;
+  font-weight: 800;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  box-shadow: inset 0 0 0 1px rgba(74, 70, 59, 0.12);
+  cursor: pointer;
+  text-align: center;
+  outline: none;
+}
+
+.pfscan .pfscan-hotkey-input:focus {
+  box-shadow: inset 0 0 0 2px #F0C654;
+}
+
+.pfscan .pfscan-hotkey-input.is-recording {
+  color: #8A6B14;
+  background: #FFF7DD;
+}
+
+.pfscan .pfscan-hotkey-input:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.pfscan-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: 9px;
+  background: #FAF7EE;
+  color: #5E594C;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.pfscan-mini-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.pfscan-hotkey-hint {
+  margin: 0;
+  color: #7F7A69;
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.pfscan-steps {
+  margin: 0;
+  padding: 0 0 0 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: #5E594C;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.pfscan-steps li::marker {
+  color: #B58A1B;
+  font-weight: 800;
+}
+
+.pfscan-steps b {
+  color: #38352F;
+}
+
+.pfscan-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 2px;
+}
+
+.pfscan-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 14px;
+  border-radius: 11px;
+  background: #E2DFD2;
+  color: #4A463B;
+  font-size: 13px;
+  font-weight: 800;
+  cursor: pointer;
+  transition: background 0.15s ease, transform 0.15s ease, opacity 0.15s ease;
+}
+
+.pfscan-btn:hover:not(:disabled) {
+  background: #D9D5C5;
+}
+
+.pfscan-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.pfscan-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.pfscan-btn.is-primary {
+  background: #F0C654;
+  color: #38352F;
+  box-shadow: 0 2px 0 rgba(158, 118, 18, 0.16);
+}
+
+.pfscan-btn.is-primary:hover:not(:disabled) {
+  background: #EAC04A;
+}
+
+.pfscan-btn.is-stop {
+  background: #38352F;
+  color: #F0C654;
+}
+
+.pfscan-btn.is-stop:hover:not(:disabled) {
+  background: #4A463B;
+}
+
+.pfscan-muted {
+  margin: 0;
+  font-size: 12px;
+  color: #8F8A7B;
+  line-height: 1.5;
+}
+
+.pfscan-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 9px 11px;
+  border-radius: 13px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  font-weight: 600;
+}
+
+.pfscan-notice svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.pfscan-notice.is-info {
+  background: #EFECE0;
+  color: #4A463B;
+}
+
+.pfscan-notice.is-ok {
+  background: #E3F0E5;
+  color: #245C45;
+}
+
+.pfscan-notice.is-warn {
+  background: #FBEFD9;
+  color: #7A5417;
+}
+
+.pfscan-notice.is-error {
+  background: #FBE5DE;
+  color: #8A3829;
+}
+
+.pfscan-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.pfscan-stats > div {
+  background: #EFECE0;
+  border-radius: 13px;
+  padding: 8px 6px 7px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  min-width: 0;
+}
+
+.pfscan-stats strong {
+  font-size: 19px;
+  line-height: 1.2;
+  color: #38352F;
+  font-variant-numeric: tabular-nums;
+}
+
+.pfscan-stats span {
+  font-size: 11px;
+  color: #7F7A69;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.pfscan-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pfscan-progress-head,
+.pfscan-progress-ends {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: #8C8778;
+  font-weight: 600;
+}
+
+.pfscan-progress-track {
+  position: relative;
+  height: 9px;
+  border-radius: 999px;
+  background: #E4E0D2;
+  overflow: hidden;
+}
+
+.pfscan-progress-track i {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #E3B83F, #F0C654);
+  transition: left 0.2s ease, width 0.2s ease;
+}
+
+.pfscan-side {
+  background: #F5F1E4;
+  border-radius: 17px;
+  padding: 12px 12px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.pfscan-side-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  padding: 0 2px;
+}
+
+.pfscan-side-head h3 {
+  margin: 0;
+  font-size: 13.5px;
+  color: #38352F;
+}
+
+.pfscan-side-head span {
+  color: #8F8A7B;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.pfscan-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 5px;
+  min-height: 180px;
+  padding: 16px;
+  color: #9B9686;
+}
+
+.pfscan-empty p {
+  margin: 2px 0 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: #6B6658;
+}
+
+.pfscan-empty span {
+  max-width: 250px;
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.pfscan-preview-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 245px;
+  overflow: auto;
+  padding-right: 2px;
+}
+
+.pfscan-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 10px;
+  background: rgba(255, 253, 246, 0.7);
+  font-size: 12.5px;
+  color: #5E594C;
+}
+
+.pfscan-row.is-changed {
+  background: #FFFDF6;
+  box-shadow: inset 3px 0 0 #F0C654;
+}
+
+.pfscan-row > span:first-child {
+  min-width: 0;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pfscan-row em {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: #EFECE0;
+  color: #7F7A69;
+  font-style: normal;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.pfscan-num {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.pfscan-num b {
+  font-weight: 600;
+  color: #9A9585;
+}
+
+.pfscan-num strong {
+  color: #38352F;
+  font-weight: 800;
+}
+
+.pfscan-num i {
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 800;
+  padding: 1px 5px;
+  border-radius: 6px;
+}
+
+.pfscan-num i.is-up {
+  background: #E3F0E5;
+  color: #2A6B4D;
+}
+
+.pfscan-num i.is-down {
+  background: #FBE5DE;
+  color: #934531;
+}
+
+.pfscan-empty-small {
+  padding: 18px 10px;
+  text-align: center;
+  color: #8F8A7B;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.pfscan-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 8px 9px;
+  border-radius: 11px;
+  background: #FBEFD9;
+  color: #7A5417;
+  font-size: 12px;
+  line-height: 1.55;
+  font-weight: 600;
+}
+
+.pfscan-warning svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.pfscan-warning.is-soft {
+  background: #ECE8DB;
+  color: #6E695C;
+}
+
+.pfscan-write-hint {
+  margin: 0;
+  color: #7F7A69;
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+@media (max-width: 1050px) {
+  .pfscan-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .pfscan-preview-list {
+    max-height: 210px;
+  }
+}
+
+@media (max-width: 600px) {
+  .pfscan {
+    padding: 14px;
+    border-radius: 20px;
+  }
+
+  .pfscan-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

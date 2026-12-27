@@ -1,5 +1,6 @@
 import { it, vi } from 'vitest';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { parseSave, record, confirmPlan, checkpoint, backupInitial, gardenKey } from '../src/store';
 import { optimize, applyPlan } from '../src/engine';
@@ -9,7 +10,7 @@ import { flowers, quality } from '../src/data';
 import type { Garden, Plan, Save, Stage } from '../src/model';
 
 const ROOT = process.cwd();
-const OUT = resolve(ROOT, process.env.PEITFLOWER_SIM_OUT ?? '我的花田.local/验收-1218/deliver/花田规划-14天验收');
+const OUT = resolve(process.env.PEITFLOWER_SIM_OUT ?? resolve(tmpdir(), 'peitflower-acceptance', 'deliver', '花田规划-14天验收'));
 const INPUT = resolve(ROOT, process.env.PEITFLOWER_SIM_INPUT ?? 'tests/fixtures/real-initial-save.json');
 
 function writeJson(path: string, value: unknown): void {

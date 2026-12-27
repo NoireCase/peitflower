@@ -46,6 +46,7 @@ const DB_NAME = 'peitflower-store';
 const DB_VERSION = 1;
 const STORE_NAME = 'save';
 const RECORD_KEY = 'current';
+const BEFORE_WIZARD = 'before-wizard';
 
 const STAGE_KEYS: readonly Stage[] = ['seed', 'seedling', 'bud', 'plant'];
 const STAGE_KEY_SET = new Set<string>(STAGE_KEYS);
@@ -1485,6 +1486,24 @@ function nextLogId(log: Entry[], prefix: string): string {
 }
 
 /**
+ * 是否为首页/今日手账应展示的每日新增事件。
+ * 沿用历史日志口径：排除盘点、导入、分享码、恢复、方案/初始化等非每日收获记录，
+ * 优先识别 daily: 事件，其次按中文文案关键词判断；Planner 与 HarvestBar 共用这一份实现。
+ */
+export function isDailyGainEntry(entry: Pick<Entry, 'id' | 'date' | 'text' | 'delta'>): boolean {
+  if (!Number.isFinite(entry.delta) || entry.delta <= 0) return false;
+  const id = entry.id.trim();
+  const text = entry.text.trim();
+  if (id.startsWith('harvest-') || id.startsWith('确认-')) return false;
+  if (/^(pf1|pf2|pf|import|share|calibrate)[-_]/i.test(id)) return false;
+  if (/导入|分区计划|恢复|初始化|快照|方案|搬运|分享码|基线|校准|盘点|PF[12]|库存基线|初始库存/.test(text)) {
+    return false;
+  }
+  if (id.startsWith('daily:')) return true;
+  return /新增|新购|花苞|收获|获得|入库/.test(text);
+}
+
+/**
  * 记录一次库存增量事件。正数增加库存并解锁图鉴，负数扣减库存但不得为负。
  * 相同 eventId 只生效一次。不修改输入对象。
  */
@@ -1682,12 +1701,12 @@ export function restore(s: Save, index: number): Save {
  * 重新规划前备份当前状态：仅在 history 末尾追加独立快照（深拷贝花园并按当前布局 analyze），
  * 不改动布局、库存、日志、方案与勾选。沿用“恢复前备份”日期序列，重复调用不覆盖旧记录。
  */
-export function backupInitial(s: Save): Save {
+export function backupInitial(s: Save, original: Save = s): Save {
   const next = clone(s);
   const date = today();
   const backupDate = backupSnapshotDate(next.history, date);
   const moves = dayMoves(next.history, date);
-  next.history.push(makeSnapshot(next.garden, backupDate, moves));
+  next.history.push(makeSnapshot(original.garden, backupDate, moves));
   return next;
 }
 
@@ -1709,6 +1728,7 @@ export function changed(s: Save, g: Garden): Save {
 /* -------------------------------------------------------------------------- */
 
 let memorySave: string | null = null;
+let memoryBeforeWizard: string | null = null;
 
 function hasIndexedDB(): boolean {
   return typeof indexedDB !== 'undefined' && indexedDB !== null;
@@ -1746,7 +1766,7 @@ function openDatabase(): Promise<IDBDatabase> {
   });
 }
 
-async function idbRead(): Promise<string | null> {
+async function idbRead(key: string): Promise<string | null> {
   const db = await openDatabase();
   try {
     return await new Promise<string | null>((resolve, reject) => {
@@ -1771,7 +1791,7 @@ async function idbRead(): Promise<string | null> {
         reject(new Error(`读取本地存档失败：${transaction.error?.message ?? '未知错误'}`));
       transaction.onabort = () => reject(new Error('读取本地存档失败：事务中止'));
       try {
-        const request = transaction.objectStore(STORE_NAME).get(RECORD_KEY);
+        const request = transaction.objectStore(STORE_NAME).get(key);
         request.onsuccess = () => {
           value = request.result;
         };
@@ -1784,7 +1804,7 @@ async function idbRead(): Promise<string | null> {
   }
 }
 
-async function idbWrite(raw: string): Promise<void> {
+async function idbWrite(raw: string, original?: string): Promise<void> {
   const db = await openDatabase();
   try {
     await new Promise<void>((resolve, reject) => {
@@ -1800,8 +1820,11 @@ async function idbWrite(raw: string): Promise<void> {
         reject(new Error(`保存本地存档失败：${transaction.error?.message ?? '未知错误'}`));
       transaction.onabort = () => reject(new Error('保存本地存档失败：事务中止'));
       try {
-        transaction.objectStore(STORE_NAME).put(raw, RECORD_KEY);
+        const store = transaction.objectStore(STORE_NAME);
+        if (original !== undefined) store.put(original, BEFORE_WIZARD);
+        store.put(raw, RECORD_KEY);
       } catch (error) {
+        transaction.abort();
         reject(new Error(`保存本地存档失败：${errorText(error)}`));
       }
     });
@@ -1814,13 +1837,18 @@ async function idbWrite(raw: string): Promise<void> {
  * 从独立 IndexedDB 数据库读取存档。无数据时返回 fresh()。
  * 在没有 IndexedDB 的运行环境（如纯 Node 测试）退回模块内存存储，保证接口可用。
  */
-export async function load(): Promise<Save> {
+export async function load(source: 'current' | 'before-wizard' = 'current'): Promise<Save> {
+  if (source === BEFORE_WIZARD) {
+    const original = storageMode() === 'memory' ? memoryBeforeWizard : await idbRead(BEFORE_WIZARD);
+    if (!original) throw new Error('暂无重新开园前的完整备份');
+    return parseSave(original);
+  }
   const mode = storageMode();
   if (mode === 'memory') {
     if (memorySave === null) return fresh();
     return parseSave(memorySave);
   }
-  const raw = await idbRead();
+  const raw = await idbRead(RECORD_KEY);
   if (raw === null) return fresh();
   return parseSave(raw);
 }
@@ -1828,7 +1856,7 @@ export async function load(): Promise<Save> {
 /**
  * 校验存档后写入独立 IndexedDB 数据库。
  */
-export async function save(s: Save): Promise<void> {
+export async function save(s: Save, beforeWizard?: Save): Promise<void> {
   const mode = storageMode();
   let raw: string | undefined;
   try {
@@ -1838,9 +1866,12 @@ export async function save(s: Save): Promise<void> {
   }
   if (typeof raw !== 'string') throw new Error('保存存档失败：存档必须是对象');
   parseSave(raw);
+  const original = beforeWizard && JSON.stringify(beforeWizard);
+  if (original !== undefined) parseSave(original);
   if (mode === 'memory') {
+    if (original !== undefined) memoryBeforeWizard = original;
     memorySave = raw;
     return;
   }
-  await idbWrite(raw);
+  await idbWrite(raw, original);
 }

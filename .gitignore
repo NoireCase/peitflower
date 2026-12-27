@@ -1,13 +1,28 @@
 node_modules/
 dist/
+release/
 coverage/
 .vite/
 *.tsbuildinfo
 .DS_Store
 
-# 本地参考与私人测试文件
+# 本地参考、私人测试与第三方组件
 MaaPetit/
+maapetit/
 我的花田.local/
 *.local
 *.zip
 empty.txt
+
+# 私人审查记录、迁移文档与迁移压缩包
+REVIEW_CHAT.md
+REVIEW_HANDOFF.md
+MIGRATION_README.md
+PROJECT_HANDOFF.md
+修改记录/
+_private/
+Petitflower-Private-Transfer-*.zip
+
+# 私有本地 OCR 识别组件、图谱与嵌入式运行时（含第三方 AGPL-3.0 派生资源，不公开上传）
+src-tauri/recognizer/
+src-tauri/target/
