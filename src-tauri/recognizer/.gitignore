@@ -1,0 +1,4 @@
+# Runtime is staged locally from the user's MaaPetit install; it is not source.
+runtime/
+__pycache__/
+*.pyc

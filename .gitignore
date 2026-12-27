@@ -6,7 +6,7 @@ coverage/
 *.tsbuildinfo
 .DS_Store
 
-# 本地参考、私人测试与第三方组件
+# 本地参考、私人测试与第三方原始目录
 MaaPetit/
 maapetit/
 我的花田.local/
@@ -23,6 +23,8 @@ PROJECT_HANDOFF.md
 _private/
 Petitflower-Private-Transfer-*.zip
 
-# 私有本地 OCR 识别组件、图谱与嵌入式运行时（含第三方 AGPL-3.0 派生资源，不公开上传）
-src-tauri/recognizer/
+# 本地内嵌 Python 二进制运行时与缓存（不入 Git，随桌面发行包打包）
+src-tauri/recognizer/runtime/
+src-tauri/recognizer/__pycache__/
+src-tauri/recognizer/*.pyc
 src-tauri/target/

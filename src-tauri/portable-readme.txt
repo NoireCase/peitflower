@@ -1,11 +1,11 @@
-花田手记 · 星布谷地 — Windows 桌面客户端 0.1.0
+花田手记 · 星布谷地 — Windows 桌面客户端 0.2.0
 
 启动：双击 Peitflower.exe。
 环境：Windows 10/11 x64；Microsoft Edge WebView2 Runtime（Windows 11 通常已内置）。
 
-这是绿色便携目录，请保持 Peitflower.exe、WebView2Loader.dll 与 recognizer 文件夹在同一目录。
-现有花田记录、规划、历史与“背包 → 识图读取”的手动识花功能可用。
-本版包含模式一：手动逐页翻页，按自定义全局快捷键（默认 Ctrl+Alt+H）识别当前游戏画面；
+这是免安装绿色便携目录，请保持 Peitflower.exe、WebView2Loader.dll 与 recognizer 文件夹在同一目录。
+本版包含完整第 1–4 阶段更新：跨田规则统一、需求匹配分田优化、普通花染色动态均衡生产、
+两列隔离分区混种、每日增量规划性能大幅优化、重新开园完整存档备份，以及“背包 → 识图读取”模式一手动识花。
 不包含自动翻页或自动摆阵。
 
 识图前请把游戏设为简体中文、16:9 或 16:10 窗口/无边框全屏（不要最小化，识别失败可尝试关闭 HDR），
@@ -15,3 +15,5 @@
 
 数据保存在当前 Windows 用户的 WebView 本地存储中，与浏览器网页版的 IndexedDB 不共享；
 可从网页版设置页导出 JSON 再导入客户端。
+
+许可说明：本软件按 GNU AGPL-3.0-only 发布，完整条款见同目录 LICENSE，第三方组件声明见 THIRD_PARTY_NOTICES.md。

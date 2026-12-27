@@ -163,4 +163,4 @@ END
 - 配方事实底稿来自社区 BWIKI“星布谷地杂交”词条，**署名 yuka 等 BWIKI 词条贡献者**，许可 **CC BY-SA 4.0**；来源与许可链接见第 1 节。
 - 本项目对配方事实的重新整理（`src/data.ts` 中的派生数据及本文件相关整理）按 CC BY-SA 4.0 提供；传播或再加工时请保留来源、署名、许可链接与相同方式共享要求。
 - 交叉核对来源的权利归各自原作者所有，本项目仅记录链接与核对结论，不复制其内容。
-- 项目原创代码与文档的许可见根目录 [LICENSE](../LICENSE)（MIT + NO CLAUDE License / MITNC-1.0，Copyright (c) 2026 NoireCase）；上述 BWIKI 配方整理内容仍按 CC BY-SA 4.0 提供，不附加 MITNC-1.0 的限制条款。
+- 项目整体采用 **GNU Affero General Public License v3.0 (AGPL-3.0-only)** 发布，完整条款见根目录 [LICENSE](../LICENSE)，第三方组件与素材声明见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)；上述 BWIKI 配方整理内容仍保留 CC BY-SA 4.0 署名与相同方式共享要求。

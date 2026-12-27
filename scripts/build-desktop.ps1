@@ -82,13 +82,21 @@ Copy-Item -LiteralPath $setup -Destination (Join-Path $releaseDir $setupName) -F
 Copy-Item -LiteralPath $builtExe -Destination (Join-Path $portableDir 'Peitflower.exe') -Force
 Copy-Item -LiteralPath $loader -Destination (Join-Path $portableDir 'WebView2Loader.dll') -Force
 Copy-Item -LiteralPath (Join-Path $root 'src-tauri\portable-readme.txt') -Destination (Join-Path $portableDir 'README.txt') -Force
+Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $portableDir 'LICENSE') -Force
+Copy-Item -LiteralPath (Join-Path $root 'THIRD_PARTY_NOTICES.md') -Destination (Join-Path $portableDir 'THIRD_PARTY_NOTICES.md') -Force
 Copy-Item -LiteralPath $recognizerDir -Destination (Join-Path $portableDir 'recognizer') -Recurse -Force
 
 $portableZip = Join-Path $releaseDir "Peitflower_$($version)_x64-portable.zip"
 if (Test-Path -LiteralPath $portableZip) {
     Remove-Item -LiteralPath $portableZip -Force
 }
-Compress-Archive -LiteralPath $portableDir -DestinationPath $portableZip -CompressionLevel Optimal
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::CreateFromDirectory(
+    $portableDir,
+    $portableZip,
+    [System.IO.Compression.CompressionLevel]::Optimal,
+    $true
+)
 
 $sums = @(
     (Join-Path $releaseDir $setupName),
