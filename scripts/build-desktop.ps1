@@ -5,35 +5,55 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$tools = Join-Path (Split-Path $root -Parent) '_tools'
+$tools = Join-Path $root '_tools'
+if (-not (Test-Path -LiteralPath $tools)) {
+    $tools = Join-Path (Split-Path $root -Parent) '_tools'
+}
 
-# This checkout's build host keeps its portable toolchain beside the repository,
-# in ..\_tools. Nothing in the app itself depends on that location.
+# Resolve portable toolchain from .\_tools (preferred) or ..\_tools, falling back
+# to system Node.js when no portable node archive is present.
 $nodeDir = Get-ChildItem -LiteralPath $tools -Directory -Filter 'node-*-win-x64' -ErrorAction SilentlyContinue |
     Sort-Object Name -Descending | Select-Object -First 1
-$mingwDir = Get-ChildItem -LiteralPath $tools -Directory -Filter 'winlibs*' -ErrorAction SilentlyContinue |
-    ForEach-Object { Join-Path $_.FullName 'mingw64\bin' } |
-    Where-Object { Test-Path (Join-Path $_ 'gcc.exe') } |
-    Select-Object -First 1
-$cargoBin = Join-Path $tools 'cargo\bin'
-$cargoExe = Join-Path $cargoBin 'cargo.exe'
+if ($nodeDir) {
+    $node = Join-Path $nodeDir.FullName 'node.exe'
+} else {
+    $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+    $node = if ($nodeCmd) { $nodeCmd.Source } else { $null }
+}
 
-if (-not $nodeDir -or -not (Test-Path $cargoExe) -or -not $mingwDir) {
-    throw "Portable toolchain not found: expected Node, Rust/Cargo and WinLibs under ..\_tools."
+$mingwCandidates = @()
+$directMingw = Join-Path $tools 'mingw64\bin'
+if (Test-Path -LiteralPath (Join-Path $directMingw 'gcc.exe')) {
+    $mingwCandidates += $directMingw
+}
+$mingwCandidates += Get-ChildItem -LiteralPath $tools -Directory -Filter 'winlibs*' -ErrorAction SilentlyContinue |
+    ForEach-Object { Join-Path $_.FullName 'mingw64\bin' } |
+    Where-Object { Test-Path -LiteralPath (Join-Path $_ 'gcc.exe') }
+$mingwDir = $mingwCandidates | Select-Object -First 1
+
+$rustupCargoBin = Join-Path $tools 'cargo\bin'
+$standaloneRustBin = Join-Path $tools 'rust\bin'
+if (Test-Path -LiteralPath (Join-Path $rustupCargoBin 'cargo.exe')) {
+    $cargoBin = $rustupCargoBin
+} elseif (Test-Path -LiteralPath (Join-Path $standaloneRustBin 'cargo.exe')) {
+    $cargoBin = $standaloneRustBin
+} else {
+    $cargoBin = $null
+}
+
+if (-not $node -or -not (Test-Path -LiteralPath $node) -or -not $cargoBin -or -not $mingwDir) {
+    throw "Toolchain not found: expected Node (portable or system), Rust/Cargo and WinLibs under $tools."
 }
 
 $env:RUSTUP_HOME = Join-Path $tools 'rustup'
 $env:CARGO_HOME = Join-Path $tools 'cargo'
 $env:CC_x86_64_pc_windows_gnu = Join-Path $mingwDir 'x86_64-w64-mingw32-gcc.exe'
 $env:AR_x86_64_pc_windows_gnu = Join-Path $mingwDir 'ar.exe'
-$env:Path = @(
-    $nodeDir.FullName,
-    $mingwDir,
-    $cargoBin,
-    $env:Path
-) -join ';'
+$pathParts = @()
+if ($nodeDir) { $pathParts += $nodeDir.FullName }
+$pathParts += @($mingwDir, $cargoBin, $env:Path)
+$env:Path = $pathParts -join ';'
 
-$node = Join-Path $nodeDir.FullName 'node.exe'
 $tauriCli = Join-Path $root 'node_modules\@tauri-apps\cli\tauri.js'
 $arguments = @($tauriCli, 'build', '--target', 'x86_64-pc-windows-gnu')
 if ($SkipBundle) {

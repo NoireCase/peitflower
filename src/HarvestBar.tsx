@@ -6,6 +6,7 @@ import {
   Flower2,
   Minus,
   Plus,
+  ScanSearch,
   Search,
   Sparkles,
   Sprout,
@@ -14,6 +15,7 @@ import {
 import { flowers, isTerminalFlower, quality, stages, today } from './data';
 import { changed, isDailyGainEntry, parseText, record } from './store';
 import type { Garden, Item, Phase, Save, Stage } from './model';
+import { FlowerScanPanel } from './FlowerScanPanel';
 import { Bloom } from './ui';
 import './harvest-bar.css';
 
@@ -90,7 +92,9 @@ export function HarvestBar({
   defaultExpanded = false,
 }: HarvestBarProps) {
   const todayText = today();
+  const isDesktop = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
   const [expanded, setExpanded] = useState(defaultExpanded);
+  const [scanOpen, setScanOpen] = useState(false);
   const [mode, setMode] = useState<'pick' | 'paste'>('pick');
   const [stage, setStage] = useState<Stage>('bud');
   const [species, setSpecies] = useState<string>('全部');
@@ -233,7 +237,7 @@ export function HarvestBar({
   const selectedBudCount = budEntries.filter((entry) => !uncheckedBuds.has(entry.key)).length;
 
   return (
-    <section className="pfhb" aria-label="今日备忘打卡">
+    <section className="pfhb" aria-label="今日备忘打卡" data-tour="harvest-bar">
       <div className="pfhb-bar">
         <div className="pfhb-summary">
           <span className="pfhb-icon-pill" aria-hidden="true">
@@ -277,12 +281,29 @@ export function HarvestBar({
             </div>
           )}
 
+          {isDesktop && (
+            <button
+              type="button"
+              className={`pfhb-scan-btn${scanOpen ? ' is-open' : ''}`}
+              aria-expanded={scanOpen}
+              onClick={() => {
+                setScanOpen((v) => !v);
+                setExpanded(false);
+                setBudPickerOpen(false);
+              }}
+            >
+              <ScanSearch size={14} />
+              识图同步
+            </button>
+          )}
+
           <button
             type="button"
             className={`primary pfhb-record-btn${expanded ? ' is-open' : ''}`}
             aria-expanded={expanded}
             onClick={() => {
               setExpanded((v) => !v);
+              setScanOpen(false);
               setPostCommit(null);
             }}
           >
@@ -291,6 +312,17 @@ export function HarvestBar({
           </button>
         </div>
       </div>
+
+      {scanOpen && (
+        <div className="pfhb-drawer pfhb-scan-drawer">
+          <FlowerScanPanel
+            s={s}
+            update={update}
+            notify={notify}
+            onClose={() => setScanOpen(false)}
+          />
+        </div>
+      )}
 
       {budPickerOpen && budEntries.length > 0 && (
         <div className="pfhb-bud-panel">

@@ -145,14 +145,12 @@ export function checkGroupFieldPolicies(
     legacyCell?: (key: string, plant: Plant) => boolean;
   },
 ): GroupHardFailure | null {
-  const keptGroup = Boolean(options?.keptGroup);
   const legacyCell = options?.legacyCell;
-  if (keptGroup) return null;
 
   for (const cell of cells.distinct) {
     const f = cell.field;
     const p = cell.policy;
-    if (f.id === cells.space.field.id && hasHardPolicy(p) && !policyAllowsItem(p, taskSpecies)) {
+    if (hasHardPolicy(p) && !policyAllowsItem(p, taskSpecies)) {
       return {
         kind: '区域用途冲突',
         message: `花田 ${f.name} 不允许该品类繁育`,

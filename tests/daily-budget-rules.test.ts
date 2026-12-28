@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fresh } from '../src/data';
-import { parseSave, confirmPlan, dailyRemainingBudget, gardenKey } from '../src/store';
+import { parseSave, confirmPlan, gardenKey } from '../src/store';
 import { optimize, applyPlan } from '../src/engine';
 import {
   recipeRuleViolations,
@@ -24,9 +24,6 @@ function setFakeDay(date: string): void {
   vi.useFakeTimers();
   vi.setSystemTime(new Date(y, m - 1, d, 9, 0, 0));
 }
-function adjustmentsOf(plan: Plan): number {
-  return plan.steps.filter((x) => x.kind === 'move' || x.kind === 'remove').length;
-}
 function attach(s: Save, plans: Plan[]): Save {
   return { ...s, plans, selected: 0, checked: [], planKey: gardenKey(s.garden) };
 }
@@ -34,103 +31,22 @@ function rulesAfter(applied: Garden, base: Garden): RecipeRuleViolation[] {
   const allowed = new Set(recipeRuleViolations(base, base.layout).map((x) => x.key));
   return recipeRuleViolations(applied, applied.layout).filter((x) => !allowed.has(x.key));
 }
-function pruneTodaySnapshot(s: Save, date: string): Save {
-  const next = JSON.parse(JSON.stringify(s)) as Save;
-  next.history = next.history.filter((h) => h.date !== date);
-  return next;
-}
 
 afterEach(() => {
   vi.useRealTimers();
 });
 
-describe('每日累计调整预算', () => {
-  it('Day06 / Day08 / Day13 确认后同模拟日期：剩余预算为 0，生成建议不再含搬动/回收，再次确认不增加累计', () => {
-    for (const file of ['day06-confirmed.json', 'day08-confirmed.json', 'day13-confirmed.json']) {
-      const s = loadSave(file);
-      const date = lastDailyDate(s);
-      setFakeDay(date);
-      expect(s.garden.budget).toBe(5);
-      expect(dailyRemainingBudget(s)).toBe(0);
-      const remaining = dailyRemainingBudget(s)!;
-      const plans = optimize({ ...s.garden, budget: remaining }, 'daily');
-      expect(plans.length).toBeGreaterThan(0);
-      const plan = plans[0]!;
-      expect(adjustmentsOf(plan)).toBe(0);
-      expect(plan.steps.every((step) => step.kind === 'add')).toBe(true);
-      const confirmed = confirmPlan(attach(s, plans));
-      const todaySnap = confirmed.history.find((h) => h.date === date);
-      expect(todaySnap?.moves).toBe(5);
-      expect(dailyRemainingBudget(confirmed)).toBe(0);
-      // 超出剩余预算的直接建议必须被确认执行拒绝，库存/历史不变
-      const fullPlans = optimize(s.garden, 'daily');
-      const over = fullPlans.find((p) => adjustmentsOf(p) > 0);
-      expect(over).toBeDefined();
-      expect(() => confirmPlan(attach(s, [over!]))).toThrow(/剩余调整预算/);
-      expect(() => confirmPlan(attach(s, [over!]))).toThrow(/move\/remove|调整/);
-      vi.useRealTimers();
-    }
-  });
-
-  it('move 与 remove 都计入调整预算：多份方案同日累计不超过 5，add 不计入；次日自动恢复', () => {
-    const base = loadSave('day13-confirmed.json');
-    const date = lastDailyDate(base);
+describe('历史预算兼容', () => {
+  it.each(['06','08','13'])('Day%s 同日累计操作不阻止确认，快照仍按实际移动累计', (day) => {
+    const s = loadSave('day' + day + '-confirmed.json');
+    const date = lastDailyDate(s);
     setFakeDay(date);
-    const s = pruneTodaySnapshot(base, date);
-    expect(dailyRemainingBudget(s)).toBe(5);
-
-    const firstPlans = optimize({ ...s.garden, budget: dailyRemainingBudget(s)! }, 'daily');
-    const first = firstPlans[0]!;
-    const firstAdj = adjustmentsOf(first);
-    expect(firstAdj).toBeGreaterThan(0);
-    expect(firstAdj).toBeLessThanOrEqual(5);
-    expect(first.steps.some((x) => x.kind === 'remove')).toBe(true);
-    const afterFirst = confirmPlan(attach(s, firstPlans));
-    const snap1 = afterFirst.history.find((h) => h.date === date);
-    expect(snap1?.moves).toBe(firstAdj);
-    expect(dailyRemainingBudget(afterFirst)).toBe(5 - firstAdj);
-
-    // 剩余预算内再生成并确认（move/remove 合计 <= 剩余）
-    const remaining2 = dailyRemainingBudget(afterFirst)!;
-    const secondPlans = optimize({ ...afterFirst.garden, budget: remaining2 }, 'daily');
-    const second = secondPlans[0]!;
-    const secondAdj = adjustmentsOf(second);
-    expect(secondAdj).toBeLessThanOrEqual(remaining2);
-    const afterSecond = confirmPlan(attach(afterFirst, secondPlans));
-    const snap2 = afterSecond.history.find((h) => h.date === date);
-    expect(snap2?.moves).toBeLessThanOrEqual(5);
-    expect(snap2?.moves).toBe(firstAdj + secondAdj);
-    const remaining3 = dailyRemainingBudget(afterSecond)!;
-    expect(remaining3).toBe(5 - firstAdj - secondAdj);
-
-    // 已用完预算仍允许只含 add 的方案确认
-    const thirdPlans = optimize({ ...afterSecond.garden, budget: remaining3 }, 'daily');
-    const third = thirdPlans[0]!;
-    expect(adjustmentsOf(third)).toBe(0);
-    const afterThird = confirmPlan(attach(afterSecond, thirdPlans));
-    expect(afterThird.history.find((h) => h.date === date)?.moves).toBe(firstAdj + secondAdj);
-
-    // 次日预算自动恢复
-    const nextDay = new Date(date + 'T09:00:00');
-    nextDay.setDate(nextDay.getDate() + 1);
-    vi.setSystemTime(nextDay);
-    expect(dailyRemainingBudget(afterThird)).toBe(5);
-  });
-
-  it('初始重排不占用每日预算（store 层语义由 store.test 同时覆盖）', () => {
-    const base = loadSave('day06-confirmed.json');
-    const date = lastDailyDate(base);
-    setFakeDay(date);
-    expect(dailyRemainingBudget(base)).toBe(0);
-    // 初始规划不受每日预算限制：直接构造带预算的 Garden 调用 optimize(initial) 不抛预算错误
-    const tiny = fresh().garden;
-    tiny.fields = [{ id: 'f', name: '田', x: 1, y: 1, w: 4, h: 2, locked: false }];
-    tiny.layout = {};
-    tiny.stock = { 红向日葵: { seed: 0, seedling: 0, bud: 0, plant: 2 } };
-    tiny.budget = 0;
-    tiny.rules = { ...tiny.rules, eligible: ['plant'], community: true };
-    const plans = optimize(tiny, 'initial');
-    expect(plans.length).toBeGreaterThanOrEqual(1);
+    const plans = optimize(s.garden, 'daily');
+    expect(optimize({ ...s.garden, budget: 0 }, 'daily')).toEqual(plans);
+    const before = s.history.find(h => h.date === date)?.moves ?? 0;
+    const confirmed = confirmPlan(attach(s, plans));
+    expect(confirmed.history.find(h => h.date === date)?.moves)
+      .toBe(before + plans[0]!.steps.filter(step => step.kind === 'move').length);
   });
 });
 
@@ -139,15 +55,12 @@ describe('配方隔离与连续杂交交替', () => {
     for (const file of ['day06-confirmed.json', 'day08-confirmed.json', 'day13-confirmed.json', 'day14-confirmed.json', 'day12-confirmed.json']) {
       const s = loadSave(file);
       setFakeDay(lastDailyDate(s));
-      // 用完整设置预算生成规划，模拟“满载时继续提高利用率/安置花苞”的最激进场景
-      for (const budget of [5, dailyRemainingBudget(s) ?? 5]) {
+      for (const budget of [0, 5]) {
         const plans = optimize({ ...s.garden, budget }, 'daily');
         const plan = plans[0]!;
         const applied = applyPlan(s.garden, plan);
         expect(applied).toBeTruthy();
         expect(rulesAfter(applied, s.garden)).toEqual([]);
-        // 规划结果每行均无新增隔离/交替违规；计划步骤中的 move/remove 不超过该预算
-        expect(adjustmentsOf(plan)).toBeLessThanOrEqual(budget);
       }
       vi.useRealTimers();
     }

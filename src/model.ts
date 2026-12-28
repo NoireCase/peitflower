@@ -122,7 +122,7 @@ export type Garden = {
   album: string[];
   mode: Mode;
   target: string;
-  /** 单次最多搬动已有花株的数量；null 表示不限，不限制新增花株。 */
+  /** 只为旧版存档往返保留，不参与求解、执行或计数。 */
   budget: number | null;
   rules: Rules;
   recipes: Recipe[];

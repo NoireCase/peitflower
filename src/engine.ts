@@ -21,6 +21,7 @@ import {
   newRecipeRuleViolations,
   normalizeGardenV2,
   planGarden,
+  reservedGroups,
   recipeSpeciesValid,
 } from './placement';
 import {
@@ -902,20 +903,6 @@ export function applyPlan(g: Garden, p: Plan): Garden {
   if (!Array.isArray(p.steps)) throw new Error('方案非法：缺少步骤列表');
   if (!p.layout || typeof p.layout !== 'object') throw new Error('方案非法：缺少结果布局');
 
-  const rawBudget: unknown = g.budget;
-  let budget: number | null;
-  if (rawBudget === null || rawBudget === undefined) {
-    budget = null;
-  } else if (
-    typeof rawBudget !== 'number' ||
-    !Number.isInteger(rawBudget) ||
-    rawBudget < 0
-  ) {
-    throw new Error('预算非法：应为非负整数或空');
-  } else {
-    budget = rawBudget;
-  }
-
   if (p.phase !== undefined && p.phase !== 'initial' && p.phase !== 'daily') {
     throw new Error('方案非法：未知阶段');
   }
@@ -926,7 +913,6 @@ export function applyPlan(g: Garden, p: Plan): Garden {
   const board = new Board(gNorm);
   const layout = cloneLayout(g.layout);
   const stock = cloneStockForApply(g.stock);
-  let moveCount = 0;
 
   for (let i = 0; i < p.steps.length; i++) {
     const stepNo = i + 1;
@@ -988,12 +974,8 @@ export function applyPlan(g: Garden, p: Plan): Garden {
         const issue = checkPhaseTarget(gNorm, to, source, layout, phase);
         if (issue) throw new Error(`第${stepNo}步移动失败：目标格 ${to.key} ${issue}`);
       }
-      if (phase !== 'initial' && budget !== null && moveCount >= budget) {
-        throw new Error(`第${stepNo}步超出移动预算（预算 ${budget}）`);
-      }
       layout[to.key] = { id: source.id, stage: source.stage };
       delete layout[from.key];
-      moveCount++;
       continue;
     }
 
@@ -1013,12 +995,8 @@ export function applyPlan(g: Garden, p: Plan): Garden {
       if (!board.canModifyCell(from.key, from.x, from.y)) {
         throw new Error(`第${stepNo}步移除失败：起点 ${from.key} 位于锁定区域或锁定格，不能改动`);
       }
-      if (phase !== 'initial' && budget !== null && moveCount >= budget) {
-        throw new Error(`第${stepNo}步超出调整预算（预算 ${budget}）`);
-      }
       delete layout[from.key];
       refundStock(stock, source.id, source.stage);
-      moveCount++;
       continue;
     }
 
@@ -1046,7 +1024,15 @@ export function applyPlan(g: Garden, p: Plan): Garden {
   }
 
   if (phased) validatePhasedGroups(gNorm, p, layout);
-  if (phase === 'initial') validateInitialLayout(gNorm, layout, p.groups);
+  if (phased) {
+    const all = reservedGroups(gNorm, layout, p.groups);
+    if (phase === 'initial') validateInitialLayout(gNorm, layout, all);
+    else for (const field of gNorm.fields) {
+      if (!allowsPartitionedMix(field, policyFor(gNorm, field))) continue;
+      const check = validateFieldPartitionedMix(field, layout, all);
+      if (!check.ok) throw new Error(check.message);
+    }
+  }
   {
     const ruleIssues = newRecipeRuleViolations(gNorm, layout, p.steps).filter((item) => {
       const pt = parseCoord(item.leftKey);
@@ -1199,11 +1185,8 @@ function gatherOptions(work: WorkState, config: GreedyConfig, recipes: RecipeEnt
     return freeCache;
   };
 
-  const canMoveOne =
-    config.allowMove && (g.budget === null || g.budget === undefined || work.moveCount < g.budget);
-  const canMoveTwo =
-    config.allowMove &&
-    (g.budget === null || g.budget === undefined || work.moveCount + 2 <= g.budget);
+  const canMoveOne = config.allowMove;
+  const canMoveTwo = config.allowMove;
 
   for (const { recipe, index } of recipes) {
     const sameFlower = recipe.a === recipe.b;
@@ -1921,7 +1904,7 @@ function makeWarnings(g: Garden, board: Board, plan: Plan, oldGroupCount: number
         warnings.push(`目标「${g.target}」缺少材料：${parts}。`);
       } else {
         warnings.push(
-          `目标「${g.target}」×1 材料充足，但本方案未形成该目标组（可能缺少可用空位或邻近位置，或受隔离、预算、组数上限限制）。`,
+          `目标「${g.target}」×1 材料充足，但本方案未形成该目标组（可能缺少可用空位或邻近位置，或受隔离、组数上限限制）。`,
         );
       }
     }
@@ -1945,14 +1928,11 @@ function makeWarnings(g: Garden, board: Board, plan: Plan, oldGroupCount: number
     const materialsReady = available(g).some((recipe) => missing(g, recipe).length === 0);
     if (materialsReady) {
       warnings.push(
-        '存在可用亲本或库存，但未能成组：可能缺少邻近空位或可种位置，或受隔离、预算、组数上限限制。',
+        '存在可用亲本或库存，但未能成组：可能缺少邻近空位或可种位置，或受隔离、组数上限限制。',
       );
     }
   }
 
-  if (g.budget === 0) {
-    warnings.push('预算为0：不会移动现有花株，仅使用现有布局与库存补入。');
-  }
 
   const limit = g.rules.limit;
   if (limit !== null && limit !== undefined) {

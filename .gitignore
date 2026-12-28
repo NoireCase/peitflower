@@ -6,25 +6,27 @@ coverage/
 *.tsbuildinfo
 .DS_Store
 
-# 本地参考、私人测试与第三方原始目录
-MaaPetit/
-maapetit/
-我的花田.local/
+# 本地临时文件与工具链
 *.local
 *.zip
-empty.txt
-
-# 私人审查记录、迁移文档与迁移压缩包
-REVIEW_CHAT.md
-REVIEW_HANDOFF.md
-MIGRATION_README.md
-PROJECT_HANDOFF.md
-修改记录/
-_private/
-Petitflower-Private-Transfer-*.zip
+_tools/
 
 # 本地内嵌 Python 二进制运行时与缓存（不入 Git，随桌面发行包打包）
 src-tauri/recognizer/runtime/
 src-tauri/recognizer/__pycache__/
 src-tauri/recognizer/*.pyc
 src-tauri/target/
+
+# 本地凭据和签名文件
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+*.jks
+*.keystore
+*.key.json
+.npmrc
+credentials.json

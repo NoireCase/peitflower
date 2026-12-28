@@ -217,6 +217,139 @@ class RecognizerTests(unittest.TestCase):
                 worker.capture_flower_client_area(42)
             self.assertEqual(err.exception.code, "not_game")
 
+    def test_wgc_fallback_win10_border_and_cache(self) -> None:
+        fixture = inventory_page(35, icons=[0, 1])
+        calls: list[tuple[bool | None, bool | None]] = []
+
+        class FakeFrame:
+            frame_buffer = np.concatenate(
+                [fixture, np.full((720, 1280, 1), 255, np.uint8)], axis=2
+            )
+
+        class FakeControl:
+            def stop(self) -> None:
+                pass
+
+            def wait(self) -> None:
+                pass
+
+        class FakeCapture:
+            def __init__(self, window_hwnd=None, cursor_capture=None, draw_border=None) -> None:
+                self.opts = (cursor_capture, draw_border)
+                self.handlers: dict[str, object] = {}
+
+            def event(self, fn):
+                self.handlers[fn.__name__] = fn
+                return fn
+
+            def start_free_threaded(self):
+                calls.append(self.opts)
+                if self.opts == (False, False):
+                    raise Exception(
+                        "Capture session threw an exception: Graphics capture error: "
+                        "Toggling the capture border is not supported by the Graphics Capture API on this platform."
+                    )
+                self.handlers["on_frame_arrived"](FakeFrame(), FakeControl())
+                return FakeControl()
+
+        with patch.object(worker, "_wgc_option_index", 0), \
+             patch.object(worker, "WindowsCapture", FakeCapture), \
+             patch.object(worker, "user32") as ui, \
+             patch.object(worker, "_window_frame_bounds", return_value=RECT(0, 0, 1280, 720)):
+            ui.ClientToScreen.return_value = True
+            first = worker._capture_window_wgc(42, 1280, 720)
+            self.assertEqual(first.shape, (720, 1280, 3))
+            self.assertTrue(np.array_equal(first, fixture))
+            self.assertEqual(worker._wgc_option_index, 1)
+            self.assertEqual(calls, [(False, False), (False, None)])
+
+            second = worker._capture_window_wgc(42, 1280, 720)
+            self.assertEqual(second.shape, (720, 1280, 3))
+            self.assertEqual(calls, [(False, False), (False, None), (False, None)])
+
+    def test_wgc_fallback_win10_1903_cursor_and_border(self) -> None:
+        fixture = inventory_page(35, icons=[0])
+        calls: list[tuple[bool | None, bool | None]] = []
+
+        class FakeFrame:
+            frame_buffer = np.concatenate(
+                [fixture, np.full((720, 1280, 1), 255, np.uint8)], axis=2
+            )
+
+        class FakeControl:
+            def stop(self) -> None:
+                pass
+
+            def wait(self) -> None:
+                pass
+
+        class FakeCapture:
+            def __init__(self, window_hwnd=None, cursor_capture=None, draw_border=None) -> None:
+                self.opts = (cursor_capture, draw_border)
+                self.handlers: dict[str, object] = {}
+
+            def event(self, fn):
+                self.handlers[fn.__name__] = fn
+                return fn
+
+            def start_free_threaded(self):
+                calls.append(self.opts)
+                if self.opts == (False, False):
+                    raise Exception(
+                        "Capture session threw an exception: Graphics capture error: "
+                        "Toggling the capture border is not supported by the Graphics Capture API on this platform."
+                    )
+                if self.opts == (False, None):
+                    raise Exception(
+                        "Capture session threw an exception: Graphics capture error: "
+                        "Toggling cursor capture is not supported by the Graphics Capture API on this platform."
+                    )
+                self.handlers["on_frame_arrived"](FakeFrame(), FakeControl())
+                return FakeControl()
+
+        with patch.object(worker, "_wgc_option_index", 0), \
+             patch.object(worker, "WindowsCapture", FakeCapture), \
+             patch.object(worker, "user32") as ui, \
+             patch.object(worker, "_window_frame_bounds", return_value=RECT(0, 0, 1280, 720)):
+            ui.ClientToScreen.return_value = True
+            frame = worker._capture_window_wgc(42, 1280, 720)
+            self.assertEqual(frame.shape, (720, 1280, 3))
+            self.assertEqual(worker._wgc_option_index, 2)
+            self.assertEqual(calls, [(False, False), (False, None), (None, None)])
+
+    def test_wgc_unsupported_platform_does_not_retry_and_reports_version(self) -> None:
+        calls: list[tuple[bool | None, bool | None]] = []
+
+        class FakeCapture:
+            def __init__(self, window_hwnd=None, cursor_capture=None, draw_border=None) -> None:
+                self.opts = (cursor_capture, draw_border)
+
+            def event(self, fn):
+                return fn
+
+            def start_free_threaded(self):
+                calls.append(self.opts)
+                raise Exception(
+                    "Graphics capture error: The Graphics Capture API is not supported on this platform."
+                )
+
+        def client_size(hwnd, rect):
+            rect._obj.right, rect._obj.bottom = 1280, 720
+            return True
+
+        with patch.object(worker, "_wgc_option_index", 0), \
+             patch.object(worker, "WindowsCapture", FakeCapture), \
+             patch.object(worker, "user32") as ui, \
+             patch.object(worker, "_foreground_title", return_value="星布谷地"):
+            ui.GetClientRect.side_effect = client_size
+            ui.GetForegroundWindow.return_value = 42
+            with self.assertRaises(worker.ScanError) as err:
+                worker.capture_flower_client_area(42)
+            self.assertEqual(err.exception.code, "capture_failed")
+            self.assertIn("Windows 10 1903", err.exception.message)
+            self.assertEqual(calls, [(False, False)])
+            self.assertEqual(worker._wgc_option_index, 0)
+
     def test_hotkey_parser(self) -> None:
         mods, vk, canonical = parse_hotkey("ctrl+alt+h")
         self.assertEqual(canonical, "Ctrl+Alt+H")

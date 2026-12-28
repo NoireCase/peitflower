@@ -1,3 +1,4 @@
+import { performance as clock } from 'node:perf_hooks';
 import { it, vi } from 'vitest';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,8 +9,6 @@ import {
   confirmPlan,
   changed,
   checkpoint,
-  backupInitial,
-  dailyRemainingBudget,
   gardenKey,
 } from '../src/store';
 import { optimize, applyPlan } from '../src/engine';
@@ -273,7 +272,7 @@ function unpairedAudit(g: Garden, groups: Group[]): UnpairedAudit {
         if (selfRecipe && coords.length + rec[stage === 'plant' ? 'bud' : 'plant'].length >= 2) {
           reason = '同花自交配方可配对但剩余数量/布局未能成组（需检查遗漏）';
         } else if (partnerLeft.length > 0) {
-          reason = `存在同配方剩余亲本 ${partnerLeft.join('、')}，但受既有横排间隔/已占用格或每日预算限制未组队（非遗漏有效配方）`;
+          reason = `存在同配方剩余亲本 ${partnerLeft.join('、')}，尚未组队，需另核对几何、空位及亲本占用情况`;
         } else if (selfRecipe) {
           reason = '同花自交数量不足 2 株（单株剩余）';
         } else {
@@ -289,7 +288,7 @@ function unpairedAudit(g: Garden, groups: Group[]): UnpairedAudit {
     rows,
     total: rows.reduce((n, r) => n + r.qty, 0),
     missingRecipeCheck,
-    recipeCheckResult: missingRecipeCheck.length === 0 ? '通过：未配对单株之间不存在可成组的剩余配方组合（无遗漏有效配方）' : `配方均可用；存在 ${missingRecipeCheck.length} 个剩余同配方亲本组合，受既有横排间隔/预算限制未组队（非遗漏有效配方；Day0 审查为通过）`,
+    recipeCheckResult: missingRecipeCheck.length === 0 ? '通过：未配对单株之间不存在可成组的剩余配方组合（无遗漏有效配方）' : `配方均可用；存在 ${missingRecipeCheck.length} 个剩余同配方亲本组合，尚未成组，未证明存在合法增益布局`,
     byFlower,
   };
 }
@@ -363,7 +362,7 @@ function availableUnarrangedRecipes(g: Garden, groups: Group[]) {
     const cb = r.a === r.b ? ca : freeSupply.get(r.b) ?? { plant: 0, bud: 0, fieldPlant: 0, fieldBud: 0, stockPlant: 0, stockBud: 0 };
     const current = groupCur.get(key) ?? 0;
     const pending = groupPend.get(key) ?? 0;
-    // 独立粗略估算：按现有未配对花株/花苞与背包可成组数量（不计空位/预算限制）
+    // 独立粗略估算：按现有未配对花株/花苞与背包可成组数量（不计空位）
     const potential =
       r.a === r.b
         ? Math.floor((ca.plant + ca.bud) / 2)
@@ -428,7 +427,7 @@ function backlogBudsSummary(g: Garden) {
         if (self && n >= 2) {
           reason = '同花自交至少需 2 株，但满载时缺少符合模板且不被隔离的连续空位';
         } else if (partnerAvail) {
-          reason = '有同配方亲本可用，但满载/间隔保留/预算限制下暂无合法配对位或等待后续整理';
+          reason = '有同配方亲本可用，但满载/间隔保留下暂无合法配对位或等待后续整理';
         } else {
           reason = '缺少可配对亲本（对方尚未入库或已被其他配方占用）';
         }
@@ -445,10 +444,8 @@ function backlogBudsSummary(g: Garden) {
 }
 
 // 独立验收对照：不调用规划器内部候选生成；用产品 currentGroups/pendingGroups 与规则校验判断
-// 是否存在预算范围内的单步/两格让位改进（针对当前成熟组和零搬动花苞补入）。
-function independentBudgetCheck(g: Garden): { checked: boolean; improvement: string | null } {
-  const budget = g.budget === null || g.budget === undefined ? Infinity : Math.max(0, Math.floor(g.budget));
-  if (budget <= 0) return { checked: true, improvement: null };
+// 是否存在单步/两格让位改进（针对当前成熟组和零搬动花苞补入）。
+function independentLocalCheck(g: Garden): { checked: boolean; improvement: string | null } {
   if (!Array.isArray(g.rules.eligible) || !g.rules.eligible.includes('plant')) return { checked: true, improvement: null };
   const budCurrent = (g.rules as unknown as { budEligible?: boolean }).budEligible === true;
   const currentOk = (st: Stage): boolean => st === 'plant' || (st === 'bud' && budCurrent);
@@ -512,7 +509,7 @@ function independentBudgetCheck(g: Garden): { checked: boolean; improvement: str
   const baseRuleKeys = new Set(recipeRuleViolations(g, g.layout).map((x) => x.key));
   const breaksRules = (trial: Layout): boolean =>
     recipeRuleViolations(g, trial).some((x) => !baseRuleKeys.has(x.key));
-  const spaceExists = (aKey: string, bKey: string, layoutView: Layout, field: Field, budgetMovesLeft: number): boolean => {
+  const spaceExists = (aKey: string, bKey: string, layoutView: Layout, field: Field): boolean => {
     const [ax, ay] = parseKey(aKey);
     const [bx, by] = parseKey(bKey);
     if (ay !== by || Math.abs(ax - bx) !== 1) return false;
@@ -527,7 +524,6 @@ function independentBudgetCheck(g: Garden): { checked: boolean; improvement: str
         }
       }
     }
-    void budgetMovesLeft;
     for (const sk of cands) {
       if (sk === aKey || sk === bKey) continue;
       if (layoutView[sk] || usedSpaces.has(sk) || g.locks.includes(sk)) continue;
@@ -552,6 +548,17 @@ function independentBudgetCheck(g: Garden): { checked: boolean; improvement: str
     }
     return [...out];
   };
+  for (const p of movable) {
+    const [x,y] = parseKey(p.key);
+    const k = `${x + 1},${y}`;
+    const other = g.layout[k];
+    const field = fieldAtKey(k);
+    if (!other || !field || fieldAtKey(p.key)?.id !== field.id || usedParents.has(k)) continue;
+    const recipe = pairMap.get(pkey(p.plant.id, other.id));
+    if (recipe && spaceExists(p.key, k, g.layout, field)) {
+      return { checked: true, improvement: `原位遗漏配方 ${recipe.child}，亲本 ${p.key} 与 ${k}` };
+    }
+  }
   let pendingExample: string | null = null;
   // 1) 直接单步移动/零搬动补入形成当前组（等待组示例留到当前组检查之后再返回）
   for (const p of movable) {
@@ -572,7 +579,7 @@ function independentBudgetCheck(g: Garden): { checked: boolean; improvement: str
           delete trial[q.key];
           if (!canPlace(q.plant, target, trial)) continue;
           trial[target] = { ...q.plant };
-          if (!spaceExists(p.key, target, trial, field, budget)) continue;
+          if (!spaceExists(p.key, target, trial, field)) continue;
           if (breaksRules(trial)) continue;
           return { checked: true, improvement: `单步移动 ${q.plant.id} ${q.key}→${target} 可与 ${p.plant.id} ${p.key} 形成当前组` };
         }
@@ -585,7 +592,7 @@ function independentBudgetCheck(g: Garden): { checked: boolean; improvement: str
           const newPlant: Plant = { id: other, stage: st };
           if (!canPlace(newPlant, target, trial)) continue;
           trial[target] = newPlant;
-          if (!spaceExists(p.key, target, trial, field, budget)) continue;
+          if (!spaceExists(p.key, target, trial, field)) continue;
           if (breaksRules(trial)) continue;
           if (isCur) return { checked: true, improvement: `补入 ${other}（${st}）到 ${target} 可与 ${p.plant.id} 形成当前组` };
           if (!pendingExample) pendingExample = `补入 ${other}（${st}）到 ${target} 可与 ${p.plant.id} 形成等待组`;
@@ -593,7 +600,6 @@ function independentBudgetCheck(g: Garden): { checked: boolean; improvement: str
       }
     }
   }
-  if (budget < 1) return { checked: true, improvement: null };
   // 2) 两步让位：未配对占位花株移到临时空格 + 兼容亲本/库存植物补入，形成当前组
   for (const p of movable) {
     const [px, py] = parseKey(p.key);
@@ -617,7 +623,6 @@ function independentBudgetCheck(g: Garden): { checked: boolean; improvement: str
         for (const partner of partners) {
           if (!currentOk(p.plant.stage) || !currentOk(partner.stage)) continue;
           // 田间亲本移入需要“移走占位 + 移入亲本”两次调整；库存补入只需移走占位一次调整。
-          if (partner.sourceKey && budget < 2) continue;
           const baseTrial: Layout = { ...g.layout };
           delete baseTrial[target];
           if (!canPlace({ id: partner.id, stage: partner.stage }, target, baseTrial)) continue;
@@ -628,7 +633,7 @@ function independentBudgetCheck(g: Garden): { checked: boolean; improvement: str
             if (!canPlace(blocker, park, trial)) continue;
             trial[park] = { ...blocker };
             trial[target] = { id: partner.id, stage: partner.stage };
-            if (!spaceExists(p.key, target, trial, field, budget - 1)) continue;
+            if (!spaceExists(p.key, target, trial, field)) continue;
             if (breaksRules(trial)) continue;
             return { checked: true, improvement: `移走占位 ${blocker.id} ${target}→${park} 并放入 ${partner.id}→${target} 可与 ${p.plant.id} ${p.key} 形成当前组` };
           }
@@ -657,7 +662,7 @@ function compareScoreTuple(a: number[], b: number[]): number {
   }
   return 0;
 }
-function inspectReSuggestion(confirmedGarden: Garden, reChosen: Plan | undefined, remainingBudget: number | null): {
+function inspectReSuggestion(confirmedGarden: Garden, reChosen: Plan | undefined): {
   steps: number; moves: number; removes: number; adds: number; groups: number; pending: number;
   improved: boolean; zeroIndependentCheck: string; valid: boolean; detail: string;
 } {
@@ -671,21 +676,20 @@ function inspectReSuggestion(confirmedGarden: Garden, reChosen: Plan | undefined
   const before = objectiveScoreGarden(confirmedGarden);
   const after = objectiveScoreGarden(applied);
   const improved = compareScoreTuple(after.score, before.score) > 0;
-  const budget = remainingBudget === null ? Infinity : Math.max(0, Math.floor(remainingBudget));
   let zeroCheck = '';
   let valid = false;
   let detail = '';
   if (steps === 0) {
-    const ind = independentBudgetCheck(remainingBudget === null ? confirmedGarden : { ...confirmedGarden, budget: remainingBudget });
-    zeroCheck = ind.improvement ? `独立检查发现预算内改进：${ind.improvement}` : '通过：独立检查未发现预算内单步/两格让位改进';
+    const ind = independentLocalCheck(confirmedGarden);
+    zeroCheck = ind.improvement ? `独立检查发现改进：${ind.improvement}` : '通过：独立检查未发现单步/两格让位改进';
     valid = ind.improvement === null;
-    detail = valid ? '0 步且独立检查未发现预算内改进' : zeroCheck;
+    detail = valid ? '0 步且独立检查未发现改进' : zeroCheck;
   } else {
     zeroCheck = '非0步，按有效性校验';
-    valid = improved && moves + removes <= budget;
+    valid = improved;
     detail = valid
       ? `再次建议 ${steps} 步（move ${moves}/remove ${removes}/add ${adds}）确有改进：组 ${before.cur}→${after.cur}、等待 ${before.pend}→${after.pend}、图鉴解锁当前 ${before.unlockCur.length}→${after.unlockCur.length}`
-      : `再次建议未通过有效性校验（improved=${improved}, 调整=${moves + removes}/${budget}，组 ${before.cur}→${after.cur}，等待 ${before.pend}→${after.pend}）`;
+      : `再次建议未通过有效性校验（improved=${improved}, 调整=${moves + removes}，组 ${before.cur}→${after.cur}，等待 ${before.pend}→${after.pend}）`;
   }
   return { steps, moves, removes, adds, groups: reChosen.groups.length, pending: after.pend, improved, zeroIndependentCheck: zeroCheck, valid, detail };
 }
@@ -744,6 +748,7 @@ function fieldUtilization(g: Garden, layout: Layout) {
 }
 
 type DayRecord = {
+  planningMs: number;
   day: number;
   date: string;
   addedItems: Array<{ id: string; stage: Stage; qty: number }>;
@@ -763,7 +768,6 @@ type DayRecord = {
   moveSteps: number;
   removeSteps: number;
   adjustments: number;
-  budget: number | null;
   removeDetails: Array<{ from: string; id: string; stage: Stage; reason: string; field?: string }>;
   addDetails: Array<{ to: string; id: string; stage: Stage; reason: string; field?: string }>;
   moveDetails: Array<{ from: string; to: string; id: string; stage: Stage; reason: string }>;
@@ -785,7 +789,7 @@ type DayRecord = {
   zeroIndependentCheck: string;
   unpairedMature: ReturnType<typeof unpairedMatureSummary>;
   availableUnarranged: ReturnType<typeof availableUnarrangedRecipes>;
-  budgetUsage: { limit: number | null; moves: number; removes: number; adds: number; adjustments: number; remaining: number | null; within: boolean; snapshotCumulativeAdjustments: number };
+  operationCounts: { moves: number; removes: number; adds: number; adjustments: number; snapshotMoves: number };
   ruleViolations: Array<{ kind: string; boundary: string; leftKey: string; rightKey: string; recipeLeft: string; recipeRight: string }>;
   backlogBuds: ReturnType<typeof backlogBudsSummary>;
   unpaired: UnpairedAudit;
@@ -803,10 +807,9 @@ function markdownReportForDay(rec: DayRecord, save: Save, g: Garden, plan: Plan)
   unpairedLines.push('');
   unpairedLines.push(`- 存档：\`03-每日存档/Day${String(rec.day).padStart(2, '0')}-确认后.json\``);
   unpairedLines.push(`- 方案：${rec.planName}（方案数 ${rec.planCount}）；在田 ${rec.after.field} 株，背包 ${rec.after.stock} 株；当前组 ${rec.currentGroups}，等待组 ${rec.pendingGroups}`);
-  unpairedLines.push(`- 步骤：新增 ${rec.addSteps}，搬动 ${rec.moveSteps}，移除 ${rec.removeSteps}（调整合计 ${rec.adjustments} / 预算 ${rec.budget ?? '不限'}）`);
+  unpairedLines.push(`- 步骤：新增 ${rec.addSteps}，搬动 ${rec.moveSteps}，移除 ${rec.removeSteps}（调整合计 ${rec.adjustments}）`);
   unpairedLines.push(`- 图鉴：${rec.albumBefore} → ${rec.albumAfter}（+${rec.albumNew}）`);
-  unpairedLines.push(`- 校验：应用一致性 ${rec.previewApplyMatch ? '通过' : '失败'}；确认快照一致性 ${rec.confirmSnapshotMatch ? '通过' : '失败'}；库存守恒 ${rec.conservation.ok ? '通过' : '失败'}（${rec.conservation.expected}→${rec.conservation.actual}）；确认后再次生成建议 ${rec.reSuggestSteps} 步（${rec.reSuggestValid ? '最优有效' : '未通过'}：${rec.reSuggestDetail}）`);
-  unpairedLines.push(`- 搬动预算实际使用：调整 ${rec.budgetUsage.adjustments}/${rec.budgetUsage.limit ?? '不限'}（move ${rec.budgetUsage.moves}，remove ${rec.budgetUsage.removes}，add ${rec.budgetUsage.adds}；${rec.budgetUsage.within ? '预算内' : '超预算'}；今日快照累计调整 ${rec.budgetUsage.snapshotCumulativeAdjustments}）`);
+  unpairedLines.push(`- 校验：应用一致性 ${rec.previewApplyMatch ? '通过' : '失败'}；确认快照一致性 ${rec.confirmSnapshotMatch ? '通过' : '失败'}；库存守恒 ${rec.conservation.ok ? '通过' : '失败'}（${rec.conservation.expected}→${rec.conservation.actual}）；确认后再次生成建议 ${rec.reSuggestSteps} 步（${rec.reSuggestValid ? '有效' : '未通过'}：${rec.reSuggestDetail}）`);
   unpairedLines.push(`- 配方隔离/杂交交替违规：${rec.ruleViolations.length} 处${rec.ruleViolations.length ? '（' + rec.ruleViolations.map((x) => `${x.kind}:${x.boundary}`).join('、') + '）' : ''}`);
   unpairedLines.push(`- 未配对成熟花株：${rec.unpairedMature.count} 株；可用但未安排配方：${rec.availableUnarranged.unarrangedCount} 个（有配对潜力 ${rec.availableUnarranged.count} 个）；积压花苞：${rec.backlogBuds.total} 株`);
   unpairedLines.push(`- 0步独立校验：${rec.zeroIndependentCheck}`);
@@ -912,9 +915,9 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
   // Day 0：重新规划并确认
   const originalTotal = initialInput.total;
   const backupHistoryBefore = s.history.length;
-  s = backupInitial(s);
-  const backupHistoryAfter = s.history.length;
+  const initialStart = clock.now();
   const initialPlans = optimize(s.garden, 'initial');
+  const initialMs = Math.round(clock.now() - initialStart);
   const chosen0 = initialPlans[0];
   if (!chosen0) throw new Error('Day0 未能生成初始方案');
   const suggestion0: Save = { ...s, plans: initialPlans, selected: 0, checked: [], planKey: gardenKey(s.garden) };
@@ -935,14 +938,14 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
     throw new Error(`Day0 预览/应用/确认组数不一致：${preview0.groups.length}/${preview0.pending.length} vs ${cur0.length}/${pend0.length}`);
   }
   if (!previewApplyMatch0 || !confirmSnapshotMatch0) throw new Error('Day0 应用或确认快照与方案不一致');
-  if (confirmed0.history.length < backupHistoryAfter) {
+  const backupHistoryAfter = confirmed0.history.length;
+  if (backupHistoryAfter <= backupHistoryBefore || !confirmed0.history.some(h => h.date.includes('恢复前备份'))) {
     throw new Error('Day0 确认后历史丢失了备份快照');
   }
   const after0 = countStages(confirmed0);
   if (after0.total !== originalTotal) throw new Error(`Day0 库存不守恒：${originalTotal} -> ${after0.total}`);
   const replan0 = optimize(confirmed0.garden, 'initial')[0];
-  const remaining0 = dailyRemainingBudget(confirmed0);
-  const resuggestGarden0 = remaining0 === null ? confirmed0.garden : { ...confirmed0.garden, budget: remaining0 };
+  const resuggestGarden0 = confirmed0.garden;
   const dailyReplan0 = optimize(resuggestGarden0, 'daily')[0];
   const routeViolations0 = recipeRuleViolations(confirmed0.garden, confirmed0.garden.layout);
   gapByDay.set(0, { gaps: scanRowGaps(confirmed0.garden), fnViolations: routeViolations0.filter((x) => x.kind === 'isolation').length, cur: cur0.length, pend: pend0.length, fieldPlants: after0.field, stockTotal: after0.stock });
@@ -951,7 +954,7 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
   const unpairedMature0 = unpairedMatureSummary(confirmed0.garden, cur0);
   const available0 = availableUnarrangedRecipes(confirmed0.garden, cur0);
   const backlog0 = backlogBudsSummary(confirmed0.garden);
-  const reInfo0 = inspectReSuggestion(resuggestGarden0, dailyReplan0, remaining0);
+  const reInfo0 = inspectReSuggestion(resuggestGarden0, dailyReplan0);
   const removeDetails0: DayRecord['removeDetails'] = chosen0.steps
     .filter((st) => st.kind === 'remove')
     .map((st) => {
@@ -975,6 +978,7 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
   }));
   s = confirmed0;
   const rec0: DayRecord = {
+    planningMs: initialMs,
     day: 0, date: fmtDate(0),
     addedItems: [], addedTotal: 0, maturedTotal: 0, maturedMap: {}, maturedCells: [],
     inputTotalBeforeMature: originalTotal, inputTotalAfterRecord: originalTotal,
@@ -983,7 +987,7 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
     currentGroups: cur0.length, pendingGroups: pend0.length,
     planName: chosen0.name, planCount: initialPlans.length,
     addSteps: addDetails0.length, moveSteps: moveDetails0.length, removeSteps: removeDetails0.length,
-    adjustments: moveDetails0.length + removeDetails0.length, budget: null,
+    adjustments: moveDetails0.length + removeDetails0.length,
     removeDetails: removeDetails0, addDetails: addDetails0, moveDetails: moveDetails0,
     albumBefore: originalGardenSnapshot.album.length, albumAfter: confirmed0.garden.album.length,
     albumNew: confirmed0.garden.album.length - originalGardenSnapshot.album.length,
@@ -995,7 +999,7 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
     reSuggestAdds: reInfo0.adds, reSuggestImproved: reInfo0.improved, reSuggestDetail: reInfo0.detail,
     zeroIndependentCheck: reInfo0.zeroIndependentCheck,
     unpairedMature: unpairedMature0, availableUnarranged: available0,
-    budgetUsage: { limit: null, moves: moveDetails0.length, removes: removeDetails0.length, adds: addDetails0.length, adjustments: moveDetails0.length + removeDetails0.length, remaining: null, within: true, snapshotCumulativeAdjustments: lastSnap0?.moves ?? -1 },
+    operationCounts: { moves: moveDetails0.length, removes: removeDetails0.length, adds: addDetails0.length, adjustments: moveDetails0.length + removeDetails0.length, snapshotMoves: lastSnap0?.moves ?? -1 },
     ruleViolations: routeViolations0.map((x) => ({ kind: x.kind, boundary: x.boundary, leftKey: x.leftKey, rightKey: x.rightKey, recipeLeft: x.recipeLeft, recipeRight: x.recipeRight })),
     backlogBuds: backlog0,
     unpaired: unpaired0, groupStats: groupStats(confirmed0.garden, cur0), tasks: tasks0,
@@ -1004,8 +1008,8 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
   if ((replan0?.steps.length ?? -1) !== 0) rec0.anomalies.push(`确认后再次 initial 规划仍有 ${replan0?.steps.length} 步`);
   if (!reInfo0.valid) rec0.anomalies.push(`确认后再次 daily 建议无效：${reInfo0.detail}`);
   if (routeViolations0.length > 0) rec0.anomalies.push(`Day0 配方隔离/交替违规 ${routeViolations0.length} 处`);
-  if ((lastSnap0?.moves ?? -1) !== 0) rec0.anomalies.push(`Day0 初始方案不应计入每日预算，快照累计 ${lastSnap0?.moves}`);
-  if (unpaired0.missingRecipeCheck.length > 0) rec0.anomalies.push(`存在 ${unpaired0.missingRecipeCheck.length} 个可配对但未成组的剩余配方组合`);
+  if (lastSnap0?.moves !== moveDetails0.length) rec0.anomalies.push(`初始快照搬动数不符`);
+  if (unpaired0.missingRecipeCheck.length > 0) rec0.anomalies.push(`存在 ${unpaired0.missingRecipeCheck.length} 个账面可配对的剩余组合，需另核对合法落位`);
   if (cur0.length === 0 || pend0.length === 0) rec0.anomalies.push('Day0 组数为空');
   dayRecords.push(rec0);
   writeJson(resolve(OUT, '03-每日存档/Day00-确认后.json'), confirmed0);
@@ -1017,7 +1021,7 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
     reSuggest: { steps: reInfo0.steps, groups: reInfo0.groups, moves: reInfo0.moves, removes: reInfo0.removes, adds: reInfo0.adds, improved: reInfo0.improved, valid: reInfo0.valid, detail: reInfo0.detail, zeroIndependentCheck: reInfo0.zeroIndependentCheck, initialRepeatSteps: replan0?.steps.length, names: dailyReplan0 ? [`${dailyReplan0.name}:${dailyReplan0.steps.length}步`] : [] },
     unpairedMature: unpairedMature0,
     availableUnarranged: available0,
-    budgetUsage: rec0.budgetUsage,
+    operationCounts: rec0.operationCounts,
     backlogBuds: backlog0,
   });
   writeJson(resolve(OUT, '04-每日规划/Day00-未配对库存及原因.json'), unpaired0);
@@ -1038,7 +1042,7 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
     day: 0, date: rec0.date,
     unpairedMature: unpairedMature0,
     availableUnarranged: available0,
-    budgetUsage: rec0.budgetUsage,
+    operationCounts: rec0.operationCounts,
     backlogBuds: backlog0,
     reSuggest: { steps: reInfo0.steps, moves: reInfo0.moves, removes: reInfo0.removes, adds: reInfo0.adds, improved: reInfo0.improved, valid: reInfo0.valid, detail: reInfo0.detail, zeroIndependentCheck: reInfo0.zeroIndependentCheck, names: dailyReplan0 ? [`${dailyReplan0.name}:${dailyReplan0.steps.length}步`] : [] },
   });
@@ -1141,7 +1145,9 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
       s = record(s, items, `sim-day${day}-add`, `Day${day} 模拟新增花苞`);
     }
     const inputAfterRecord = countStages(s);
+    const dailyStart = clock.now();
     const plansDay = optimize(s.garden, 'daily');
+    const planningMs = Math.round(clock.now() - dailyStart);
     const chosen = plansDay[0];
     if (!chosen) throw new Error(`Day${day} 未能生成每日方案`);
     const suggestion: Save = { ...s, plans: plansDay, selected: 0, checked: [], planKey: gardenKey(s.garden) };
@@ -1160,14 +1166,12 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
       throw new Error(`Day${day} 预览/确认组数不一致：${preview.groups.length}/${preview.pending.length} vs ${cur.length}/${pend.length}`);
     }
     if (!previewApplyMatch || !confirmSnapshotMatch) throw new Error(`Day${day} 应用或确认快照不一致`);
-    // 确认后同一模拟日期再次生成建议：使用“设置预算 - 当日已执行调整次数”的剩余预算。
-    const remaining = dailyRemainingBudget(confirmed);
-    const resuggestGarden = remaining === null ? confirmed.garden : { ...confirmed.garden, budget: remaining };
+    const resuggestGarden = confirmed.garden;
     const rePlans = optimize(resuggestGarden, 'daily');
     const reChosen = rePlans[0];
     const reSteps = reChosen?.steps.length ?? -1;
     const reGroups = reChosen?.groups.length ?? -1;
-    const reInfo = inspectReSuggestion(resuggestGarden, reChosen, remaining);
+    const reInfo = inspectReSuggestion(resuggestGarden, reChosen);
     const ruleViolations = recipeRuleViolations(confirmed.garden, confirmed.garden.layout);
     const independentGapViolations = scanRowGaps(confirmed.garden);
     const snapshotCumulative = lastSnap?.moves ?? -1;
@@ -1192,23 +1196,18 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
       .map((st) => ({ from: st.from ?? '', to: st.to ?? '', id: st.plant.id, stage: st.plant.stage, reason: st.reason }));
     const adjustments = moveDetails.length + removeDetails.length;
     const anomalies: string[] = [];
-    if (adjustments > (confirmed.garden.budget ?? Infinity)) anomalies.push(`调整步骤 ${adjustments} 超出预算 ${confirmed.garden.budget}`);
     if (after.total !== expectedTotal) anomalies.push(`库存不守恒：期望 ${expectedTotal}，实际 ${after.total}`);
-    if (!reInfo.valid) anomalies.push(`确认后再次生成建议未通过最优性/有效性校验：${reInfo.detail}`);
+    if (!reInfo.valid) anomalies.push(`确认后再次生成建议未通过有效性校验：${reInfo.detail}`);
     const unpaired = unpairedAudit(confirmed.garden, cur);
     const unpairedMature = unpairedMatureSummary(confirmed.garden, cur);
     const availableUnarranged = availableUnarrangedRecipes(confirmed.garden, cur);
     const backlogBuds = backlogBudsSummary(confirmed.garden);
-    const budgetLimit = confirmed.garden.budget === null || confirmed.garden.budget === undefined ? null : Math.max(0, Math.floor(confirmed.garden.budget));
-    const budgetUsage = {
-      limit: budgetLimit,
+    const operationCounts = {
       moves: moveDetails.length,
       removes: removeDetails.length,
       adds: addDetails.length,
       adjustments,
-      remaining: budgetLimit === null ? null : Math.max(0, budgetLimit - adjustments),
-      within: budgetLimit === null || adjustments <= budgetLimit,
-      snapshotCumulativeAdjustments: snapshotCumulative,
+      snapshotMoves: snapshotCumulative,
     };
     // Check odd rows only
     let evenRowPlanted = 0;
@@ -1222,9 +1221,9 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
     if (ruleViolations.length > 0) anomalies.push(`配方隔离/杂交交替违规 ${ruleViolations.length} 处：${ruleViolations.map((x) => `${x.kind}:${x.boundary}`).join('、')}`);
     gapByDay.set(day, { gaps: independentGapViolations, fnViolations: ruleViolations.filter((x) => x.kind === 'isolation').length, cur: cur.length, pend: pend.length, fieldPlants: after.field, stockTotal: after.stock });
     if (independentGapViolations.length > 0) anomalies.push(`独立逐行扫描：隔离位被占用 ${independentGapViolations.length} 处：${independentGapViolations.join('、')}`);
-    if (snapshotCumulative !== adjustments) anomalies.push(`今日快照累计调整 ${snapshotCumulative} 与当日方案调整 ${adjustments} 不一致`);
-    if (budgetLimit !== null && snapshotCumulative > budgetLimit) anomalies.push(`今日快照累计调整 ${snapshotCumulative} 超出预算 ${budgetLimit}`);
+    if (snapshotCumulative !== moveDetails.length) anomalies.push(`当天快照搬动 ${snapshotCumulative} 与实际 ${moveDetails.length} 不符`);
     const rec: DayRecord = {
+      planningMs,
       day, date,
       addedItems: addedItems.map((x) => ({ ...x })),
       addedTotal: addedItems.reduce((n, x) => n + x.qty, 0),
@@ -1234,7 +1233,7 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
       currentGroups: cur.length, pendingGroups: pend.length,
       planName: chosen.name, planCount: plansDay.length,
       addSteps: addDetails.length, moveSteps: moveDetails.length, removeSteps: removeDetails.length,
-      adjustments, budget: confirmed.garden.budget,
+      adjustments,
       removeDetails, addDetails, moveDetails,
       albumBefore, albumAfter: confirmed.garden.album.length, albumNew: confirmed.garden.album.length - albumBefore,
       utilization: fieldUtilization(confirmed.garden, confirmed.garden.layout),
@@ -1244,7 +1243,7 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
       reSuggestValid: reInfo.valid, reSuggestMoves: reInfo.moves, reSuggestRemoves: reInfo.removes,
       reSuggestAdds: reInfo.adds, reSuggestImproved: reInfo.improved, reSuggestDetail: reInfo.detail,
       zeroIndependentCheck: reInfo.zeroIndependentCheck,
-      unpairedMature, availableUnarranged, budgetUsage,
+      unpairedMature, availableUnarranged, operationCounts,
       ruleViolations: ruleViolations.map((x) => ({ kind: x.kind, boundary: x.boundary, leftKey: x.leftKey, rightKey: x.rightKey, recipeLeft: x.recipeLeft, recipeRight: x.recipeRight })),
       backlogBuds,
       unpaired, groupStats: groupStats(confirmed.garden, cur),
@@ -1276,7 +1275,7 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
       detailedSteps: { add: addDetails, move: moveDetails, remove: removeDetails },
       metrics: { before: inspectGarden(s.garden), preview, afterConfirm: inspectGarden(confirmed.garden) },
       reSuggest: { steps: reSteps, groups: reGroups, moves: reInfo.moves, removes: reInfo.removes, adds: reInfo.adds, improved: reInfo.improved, valid: reInfo.valid, detail: reInfo.detail, zeroIndependentCheck: reInfo.zeroIndependentCheck, names: rePlans.map((p) => `${p.name}:${p.steps.length}步`) },
-      budget: { limit: confirmed.garden.budget, moves: budgetUsage.moves, removes: budgetUsage.removes, adds: budgetUsage.adds, adjustments, remaining: budgetUsage.remaining, within: budgetUsage.within, snapshotCumulativeAdjustments: snapshotCumulative },
+      operationCounts,
       unpairedMature,
       availableUnarranged,
       backlogBuds,
@@ -1294,7 +1293,7 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
       day, date,
       unpairedMature,
       availableUnarranged,
-      budgetUsage,
+      operationCounts,
       backlogBuds,
       ruleViolations,
       reSuggest: { steps: reSteps, moves: reInfo.moves, removes: reInfo.removes, adds: reInfo.adds, improved: reInfo.improved, valid: reInfo.valid, detail: reInfo.detail, zeroIndependentCheck: reInfo.zeroIndependentCheck, names: rePlans.map((p) => `${p.name}:${p.steps.length}步`) },
@@ -1318,12 +1317,12 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
   // CSV 每日数据
   const csvHeader = [
     'Day', '日期', '当日新增花苞', '当日成熟', '在田数量', '背包数量', '当前繁育组', '等待组',
-    '新增种植步骤', '搬动步骤', '回收步骤', '调整合计', '预算', '奇数行利用率%', '总田格利用率%',
+    '新增种植步骤', '搬动步骤', '回收步骤', '调整合计', '奇数行利用率%', '总田格利用率%',
     '新解锁图鉴', '图鉴总数', '库存守恒', '确认后再生成步数', '异常',
     '未配对成熟花株数', '未配对成熟花株明细', '可用未安排配方数', '可用未安排配方',
-    '搬动预算实际使用', '搬动预算是否合规', '再次建议是否最优有效', '再次建议步数', '再次建议详情',
+    '再次建议是否有效', '再次建议步数', '再次建议详情',
     '积压花苞数', '积压花苞及原因',
-    '配方隔离/交替违规数', '违规详情', '今日快照累计调整',
+    '配方隔离/交替违规数', '违规详情', '今日快照累计搬动',
   ];
   const csvRows = [csvHeader.join(',')];
   for (const r of dayRecords) {
@@ -1333,14 +1332,12 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
     csvRows.push([
       r.day, r.date, r.addedTotal, r.maturedTotal, r.after.field, r.after.stock,
       r.currentGroups, r.pendingGroups, r.addSteps, r.moveSteps, r.removeSteps, r.adjustments,
-      r.budget ?? '不限', r.utilization.utilizationOfOddSlots, r.utilization.utilizationOfTotalGrid,
+      r.utilization.utilizationOfOddSlots, r.utilization.utilizationOfTotalGrid,
       r.albumNew, r.albumAfter, r.conservation.ok ? '是' : '否', r.reSuggestSteps, r.anomalies.join('；') || '无',
       r.unpairedMature.count, unpairedMatureText, r.availableUnarranged.unarrangedCount, unarrangedText,
-      `${r.budgetUsage.adjustments}/${r.budgetUsage.limit ?? '不限'}（move ${r.budgetUsage.moves}, remove ${r.budgetUsage.removes}, add ${r.budgetUsage.adds}）`,
-      r.budgetUsage.within ? '是' : '否',
       r.reSuggestValid ? '是' : '否', r.reSuggestSteps, r.reSuggestDetail,
       r.backlogBuds.total, backlogText,
-      r.ruleViolations.length, r.ruleViolations.map((x) => `${x.kind}:${x.boundary}`).join('、') || '无', r.budgetUsage.snapshotCumulativeAdjustments,
+      r.ruleViolations.length, r.ruleViolations.map((x) => `${x.kind}:${x.boundary}`).join('、') || '无', r.operationCounts.snapshotMoves,
     ].map((v) => {
       const text = String(v);
       return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
@@ -1357,7 +1354,7 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
     day0Audit: audit,
     conservationAllOk: dayRecords.every((r) => r.conservation.ok),
     allReSuggestValid: dayRecords.every((r) => r.reSuggestValid),
-    allBudgetWithin: dayRecords.every((r) => r.budgetUsage.within && r.budgetUsage.snapshotCumulativeAdjustments <= (r.budgetUsage.limit ?? Infinity)),
+    movesMatch: dayRecords.every((r) => r.operationCounts.snapshotMoves === r.operationCounts.moves),
     allRecipeRulesOk: dayRecords.every((r) => r.ruleViolations.length === 0),
     allReSuggestZero: dayRecords.every((r) => r.reSuggestSteps === 0),
     reSuggestZeroDays: dayRecords.filter((r) => r.reSuggestSteps === 0).map((r) => r.day),
@@ -1365,7 +1362,7 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
     allPreviewApplyMatch: dayRecords.every((r) => r.previewApplyMatch && r.confirmSnapshotMatch),
     totalAddedOver14Days: dayRecords.reduce((n, r) => n + r.addedTotal, 0),
     finalTotal: dayRecords[dayRecords.length - 1]!.after.total,
-    note: '0 步仅由独立检查确认无预算内改进后视为合理；非 0 步再次建议均经 applyPlan 验证确有当前组或等待组收益。',
+    note: '0 步经原位、单步与两格让位检查，未证明全局最优；非 0 步再次建议均经 applyPlan 验证确有当前组或等待组收益。',
   };
   writeJson(resolve(OUT, '01-验收报告/simulation-summary.json'), summary);
 
@@ -1386,8 +1383,8 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
     if (!r.conservation.ok) throw new Error(`Day${r.day} 库存不守恒`);
     if (!r.previewApplyMatch) throw new Error(`Day${r.day} 预览与应用不一致`);
     if (!r.confirmSnapshotMatch) throw new Error(`Day${r.day} 确认快照不一致`);
-    if (!r.reSuggestValid) throw new Error(`Day${r.day} 确认后再生成建议未通过最优性/有效性校验：${r.reSuggestDetail}`);
-    if (!r.budgetUsage.within) throw new Error(`Day${r.day} 超出搬动预算`);
+    if (r.operationCounts.snapshotMoves !== r.moveSteps) throw new Error(`Day${r.day} 真实移动数与快照不符`);
+    if (!r.reSuggestValid) throw new Error(`Day${r.day} 确认后再生成建议未通过有效性校验：${r.reSuggestDetail}`);
     if (r.ruleViolations.length > 0) throw new Error(`Day${r.day} 存在配方隔离/交替违规 ${r.ruleViolations.length} 处`);
   }
 
@@ -1396,8 +1393,10 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
     for (const grp of [...cur0, ...pend0]) { used0.add(grp.a); used0.add(grp.b); }
     const expectedUnpaired0 = Object.keys(confirmed0.garden.layout).filter((k) => !used0.has(k)).length;
     if (dayRecords[0]!.unpaired.total !== expectedUnpaired0) throw new Error(`Day0 未配对数量与布局重算不一致：${dayRecords[0]!.unpaired.total} vs ${expectedUnpaired0}`);
-    if (!dayRecords[0]!.unpaired.recipeCheckResult.includes('通过')) {
-      throw new Error(`Day0 配方遗漏检查未通过：${dayRecords[0]!.unpaired.recipeCheckResult}`);
+    // 账面配方可用不代表格子可用。独立枚举未占用亲本，检查原位组、单步和让位机会。
+    const check = independentLocalCheck(confirmed0.garden);
+    if (!check.checked || check.improvement) {
+      throw new Error('Day0 剩余配方存在可执行机会或未完成检查：' + (check.improvement ?? '未检查'));
     }
   }
   if (!dayRecords.every((r) => r.reSuggestValid)) throw new Error('再次建议存在未通过校验的日期');
@@ -1411,8 +1410,8 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
       const fixturePath = resolve(fixtureDir, fixtureName);
       const original = parseSave(readFileSync(fixturePath, 'utf-8'));
       const before = objectiveScoreGarden(original.garden);
-      const independent = independentBudgetCheck(original.garden);
-      const started = Date.now();
+      const independent = independentLocalCheck(original.garden);
+      const started = clock.now();
       const plans = optimize(original.garden, 'daily');
       const plan = plans[0];
       if (!plan) throw new Error(`反例 Day${day} 未生成方案`);
@@ -1422,13 +1421,11 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
       const moves = plan.steps.filter((x) => x.kind === 'move').length;
       const removes = plan.steps.filter((x) => x.kind === 'remove').length;
       const adds = plan.steps.filter((x) => x.kind === 'add').length;
-      const budget = original.garden.budget ?? 5;
       const ok =
-        moves + removes <= budget &&
         after.cur >= target &&
         after.cur > before.cur &&
         compareScoreTuple(after.score, before.score) > 0;
-      if (!ok) throw new Error(`反例 Day${day} 结果未达标：groups ${before.cur}->${after.cur}, moves ${moves + removes}/${budget}`);
+      if (!ok) throw new Error(`反例 Day${day} 结果未达标：groups ${before.cur}->${after.cur}, moves ${moves + removes}`);
       counterResults.push({
         day,
         fixture: `tests/fixtures/${fixtureName}`,
@@ -1437,19 +1434,19 @@ it('真实存档 14 天连续模拟验收（产品真实逻辑）', () => {
         independentBaselineCheck: independent,
         plan: {
           name: plan.name, stepCount: plan.steps.length, moves, removes, adds,
-          adjustments: moves + removes, budget, withinBudget: moves + removes <= budget,
+          adjustments: moves + removes,
           groupsDeclared: plan.groups.length, steps: plan.steps,
         },
         after: { currentGroups: after.cur, pendingGroups: after.pend, score: after.score, unlockedCurrent: after.unlockCur, unlockedPending: after.unlockPend },
-        durationMs: Date.now() - started,
-        conclusion: `通过：${before.cur} 组 → ${after.cur} 组（≥${target}），预算内调整 ${moves + removes}/${budget}（move ${moves}、remove ${removes}、add ${adds}），库存/布局由 applyPlan 校验通过；基线独立检查发现可改进项：${independent.improvement ?? '无'}`,
+        durationMs: Math.round(clock.now() - started),
+        conclusion: `通过：${before.cur} 组 → ${after.cur} 组（≥${target}），调整 ${moves + removes}（move ${moves}、remove ${removes}、add ${adds}），库存/布局由 applyPlan 校验通过；基线独立检查发现可改进项：${independent.improvement ?? '无'}`,
       });
       writeJson(resolve(OUT, `06-专项测试/${String(counterResults.length + 7).padStart(2, '0')}-真实反例-Day${day}/结果.json`), counterResults[counterResults.length - 1]);
     }
     writeJson(resolve(OUT, '01-验收报告/两个真实反例修复结果.json'), counterResults);
     const md = ['# 两个真实反例修复结果（固定回归输入）', '', '> 规划器无坐标硬编码；输入为第三方审核指定的原始 Day12/Day14 确认后存档副本（`tests/fixtures/` 保留原件）。', ''];
     for (const r of counterResults as Array<any>) {
-      md.push(`## Day${r.day} 反例（${r.fixture}）`, '', `- 修复前：当前组 ${r.before.currentGroups}、等待组 ${r.before.pendingGroups}、未解锁当前配方 ${r.before.unlockedCurrent.length} 种、未解锁等待配方 ${r.before.unlockedPending.length} 种`, `- 修复后：当前组 ${r.after.currentGroups}、等待组 ${r.after.pendingGroups}、未解锁当前配方 ${r.after.unlockedCurrent.join('、') || '无'}、未解锁等待配方 ${r.after.unlockedPending.join('、') || '无'}`, `- 方案：${r.plan.name}；步骤 ${r.plan.stepCount}（move ${r.plan.moves} / remove ${r.plan.removes} / add ${r.plan.adds}），调整 ${r.plan.adjustments}/${r.plan.budget}`, `- 独立基线检查：${r.independentBaselineCheck.improvement ?? '无发现（异常）'}`, `- 结论：${r.conclusion}`, '', '| 序号 | 类型 | 起点 | 终点 | 花名 | 阶段 | 原因 |', '| ---: | --- | --- | --- | --- | --- | --- |');
+      md.push(`## Day${r.day} 反例（${r.fixture}）`, '', `- 修复前：当前组 ${r.before.currentGroups}、等待组 ${r.before.pendingGroups}、未解锁当前配方 ${r.before.unlockedCurrent.length} 种、未解锁等待配方 ${r.before.unlockedPending.length} 种`, `- 修复后：当前组 ${r.after.currentGroups}、等待组 ${r.after.pendingGroups}、未解锁当前配方 ${r.after.unlockedCurrent.join('、') || '无'}、未解锁等待配方 ${r.after.unlockedPending.join('、') || '无'}`, `- 方案：${r.plan.name}；步骤 ${r.plan.stepCount}（move ${r.plan.moves} / remove ${r.plan.removes} / add ${r.plan.adds}），调整 ${r.plan.adjustments}`, `- 独立基线检查：${r.independentBaselineCheck.improvement ?? '无发现（异常）'}`, `- 结论：${r.conclusion}`, '', '| 序号 | 类型 | 起点 | 终点 | 花名 | 阶段 | 原因 |', '| ---: | --- | --- | --- | --- | --- | --- |');
       for (let i = 0; i < r.plan.steps.length; i += 1) {
         const st = r.plan.steps[i];
         md.push(`| ${i + 1} | ${st.kind} | ${st.from ?? ''} | ${st.to ?? ''} | ${st.plant.id} | ${st.plant.stage} | ${st.reason} |`);

@@ -290,6 +290,7 @@ export function FlowerScanPanel({ s, update, notify, onClose, controllerRef, pro
         if (disposed) return;
         const parsed = parseWorkerEvent(event.payload);
         if (parsed) eventHandlerRef.current(parsed);
+        else eventHandlerRef.current({ event: 'error', code: 'invalid_page', message: '识别消息无效，请重新采集', fatal: false });
       })
         .then((fn) => {
           if (disposed) {

@@ -784,6 +784,96 @@
   font-weight: 600;
 }
 
+/* 单行顶栏整合田块选择器 + 更多操作下拉菜单 */
+.pfwt-field-combo {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pfwt-more-wrap {
+  position: relative;
+}
+
+.pfwt-btn-stone.is-open {
+  background: #38352F;
+  color: #F0C654;
+}
+
+.pfwt-more-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 48;
+  min-width: 204px;
+  padding: 6px;
+  border-radius: 16px;
+  background: #FAF7EE;
+  box-shadow: 0 16px 36px rgba(56, 53, 47, 0.22), inset 0 0 0 1.5px #E2DFD2;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pfwt-more-item {
+  width: 100%;
+  min-height: 35px;
+  padding: 0 11px;
+  border-radius: 11px;
+  background: transparent;
+  color: #38352F;
+  font-size: 13px;
+  font-weight: 600;
+  justify-content: flex-start;
+  gap: 8px;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.pfwt-more-item:hover:not(:disabled) {
+  background: #EFECE0;
+}
+
+.pfwt-more-item:disabled {
+  opacity: 0.5;
+}
+
+.pfwt-more-check {
+  margin-left: auto;
+  color: #5E8735;
+}
+
+.pfwt-more-sep {
+  height: 1px;
+  margin: 4px 8px;
+  background: #E2DFD2;
+}
+
+.pfwt-more-dot {
+  width: 10px;
+  height: 10px;
+  margin: 0 2px;
+  border-radius: 3px;
+  border: 2px solid #5E8735;
+  flex: none;
+}
+
+.pfwt-farm-subline {
+  margin: 2px 0 0;
+  padding-top: 8px;
+  border-top: 1px solid #EAE5D6;
+  font-size: 12px;
+  font-weight: 600;
+  color: #7D7868;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.pfwt-farm-subline b {
+  color: #38352F;
+  font-weight: 800;
+}
+
 .pfwt-farm-brief {
   font-size: 11.5px;
   color: #5E594C;
@@ -1079,4 +1169,391 @@
   .pfwt-map-col {
     height: 360px;
   }
+}
+
+/* 大田块下拉选择器 */
+.pfwt-field-nav {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.pfwt-nav-pill {
+  min-height: 30px;
+  padding: 0 13px;
+  background: #EFECE0;
+  color: #5E594C;
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.pfwt-nav-pill.is-active {
+  background: #D7E7BC;
+  color: #3A5420;
+}
+
+.pfwt-picker-wrap {
+  position: relative;
+}
+
+.pfwt-picker-trigger {
+  min-height: 30px;
+  padding: 0 12px;
+  background: #EFECE0;
+  color: #38352F;
+  font-size: 12.5px;
+  font-weight: 700;
+  gap: 6px;
+}
+
+.pfwt-picker-trigger.is-active {
+  background: #FBF1CE;
+  box-shadow: inset 0 0 0 2px #F0C654;
+}
+
+.pfwt-picker-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+}
+
+.pfwt-picker-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 45;
+  width: 260px;
+  max-height: 320px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  background: #FAF7EE;
+  border-radius: 18px;
+  box-shadow: 0 16px 36px rgba(56, 53, 47, 0.22), inset 0 0 0 1.5px #E2DFD2;
+}
+
+.pfwt-picker-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: #EFECE0;
+  color: #948F7E;
+}
+
+.pfwt-picker-search input {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  font-size: 12.5px;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+.pfwt-picker-list {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pfwt-picker-item {
+  width: 100%;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-radius: 11px;
+  background: transparent;
+  justify-content: flex-start;
+  gap: 6px;
+  text-align: left;
+  font-size: 12.5px;
+}
+
+.pfwt-picker-item strong {
+  color: #38352F;
+  flex: 1 1 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pfwt-picker-item small {
+  color: #948F7E;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.pfwt-picker-item.is-active {
+  background: #FBF1CE;
+}
+
+.pfwt-picker-check {
+  color: #5E8735;
+}
+
+.pfwt-nav-arrows {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.pfwt-nav-arrows button {
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 999px;
+  background: #EFECE0;
+  color: #38352F;
+}
+
+/* 地图底部选中格浮条 */
+.pfwt-map-col {
+  position: relative;
+}
+
+.pfwt-cell-float {
+  position: absolute;
+  left: 12px;
+  bottom: 52px;
+  z-index: 22;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(460px, calc(100% - 24px));
+  padding: 7px 10px;
+  border-radius: 16px;
+  background: rgba(250, 247, 238, 0.96);
+  box-shadow: 0 8px 22px rgba(56, 53, 47, 0.18), inset 0 0 0 1.5px #E2DFD2;
+}
+
+.pfwt-cf-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.pfwt-cf-body strong {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 12.5px;
+  color: #38352F;
+}
+
+.pfwt-cf-body strong em {
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #D7E7BC;
+  color: #3A5420;
+}
+
+.pfwt-cf-body strong small {
+  font-size: 11px;
+  color: #948F7E;
+  font-weight: 600;
+}
+
+.pfwt-cf-body > span {
+  font-size: 11.5px;
+  color: #5E594C;
+}
+
+.pfwt-cf-preds {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.pfwt-cf-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px 1px 4px;
+  border-radius: 999px;
+  background: #E8F4D8;
+  font-size: 11px;
+  font-weight: 700;
+  color: #38352F;
+}
+
+.pfwt-cf-chip em {
+  font-style: normal;
+  font-size: 9.5px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #FBF1CE;
+  color: #8A5D12;
+}
+
+/* 地块与规则 3 页签抽屉 */
+.pfwt-dtabs {
+  flex: none;
+  display: flex;
+  gap: 4px;
+  margin: 10px 16px 0;
+  padding: 4px;
+  border-radius: 999px;
+  background: #E2DFD2;
+}
+
+.pfwt-dtabs button {
+  flex: 1 1 0;
+  min-height: 30px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: transparent;
+  color: #5E594C;
+  font-size: 12.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.pfwt-dtabs button[aria-selected='true'] {
+  background: #FFFDF8;
+  color: #38352F;
+  box-shadow: 0 2px 6px rgba(56, 53, 47, 0.12);
+}
+
+.pfwt-dfield-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 196px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pfwt-dfield-list li {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 5px;
+  border-radius: 12px;
+  background: #EFECE0;
+  box-shadow: inset 0 0 0 1.5px transparent;
+}
+
+.pfwt-dfield-list li.is-selected {
+  background: #FBF1CE;
+  box-shadow: inset 0 0 0 2px #F0C654;
+}
+
+.pfwt-dfield-main {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 28px;
+  padding: 2px 6px;
+  background: transparent;
+  justify-content: space-between;
+  font-size: 12.5px;
+}
+
+.pfwt-dfield-main strong {
+  color: #38352F;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pfwt-dfield-main small {
+  color: #7D7868;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.pfwt-dfield-lock {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0;
+  border-radius: 8px;
+  background: #FAF7EE;
+  color: #7D7868;
+}
+
+.pfwt-dfield-lock.is-locked {
+  background: #E7F0FF;
+  color: #2E65BD;
+}
+
+.pfwt-dchips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.pfwt-dchips button {
+  min-height: 28px;
+  padding: 0 11px;
+  background: #EFECE0;
+  color: #4A463B;
+  font-size: 12px;
+  font-weight: 700;
+  border-radius: 999px;
+}
+
+.pfwt-dchips button.is-on {
+  background: #38352F;
+  color: #F0C654;
+}
+
+.pfwt-species-wrap {
+  margin-top: 6px;
+}
+
+.pfwt-adv-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.pfwt-mode-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.pfwt-mode-card {
+  width: 100%;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: #EFECE0;
+  text-align: left;
+  box-shadow: inset 0 0 0 2px transparent;
+}
+
+.pfwt-mode-card.is-on {
+  background: #FBF1CE;
+  box-shadow: inset 0 0 0 2px #F0C654;
+}
+
+.pfwt-mode-card strong {
+  font-size: 13.5px;
+  color: #38352F;
+}
+
+.pfwt-mode-card span {
+  font-size: 12px;
+  color: #5E594C;
+  font-weight: 500;
 }

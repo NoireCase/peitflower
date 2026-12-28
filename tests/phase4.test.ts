@@ -1,3 +1,4 @@
+import { synthetic945Stock, reconstructed23Fields } from './syntheticGarden';
 import { describe, expect, it } from 'vitest';
 import { fresh } from '../src/data';
 import { applyPlan } from '../src/engine';
@@ -8,40 +9,6 @@ import { clearPlanCache, planGarden } from '../src/placement';
 import { summarizeProduction } from '../src/production';
 import { speciesOf } from '../src/tasks';
 import { allowsPartitionedMix, validateFieldPartitionedMix } from '../src/zones';
-
-function reconstructed942Stock(g: Garden): void {
-  const entries: Array<[string, number, number]> = [
-    ['黄向日葵', 50, 0], ['红向日葵', 53, 0], ['炽橙向日葵', 4, 0], ['绿向日葵', 56, 0], ['奶黄向日葵', 6, 0], ['淡粉向日葵', 3, 0],
-    ['白雏菊', 26, 0], ['黄雏菊', 18, 0], ['淡粉雏菊', 6, 0], ['青雏菊', 28, 0], ['青夏雏菊', 10, 0], ['堇紫雏菊', 3, 0],
-    ['白冰凌花', 40, 0], ['红冰凌花', 20, 15], ['奶桃冰凌花', 1, 0], ['橙冰凌花', 1, 0], ['奶黄冰凌花', 1, 0],
-    ['紫帝王花', 33, 18], ['白帝王花', 24, 0], ['奶桃帝王花', 13, 0], ['红帝王花', 26, 0], ['瑰茶帝王花', 8, 0], ['炽霞帝王花', 2, 0],
-    ['蓝月季', 31, 0], ['粉月季', 27, 0], ['紫霞月季', 7, 0], ['青月季', 25, 0], ['奶黄月季', 4, 0], ['黑绒月季', 1, 0],
-    ['白朱顶红', 27, 0], ['红朱顶红', 31, 0], ['奶桃朱顶红', 4, 0], ['橘朱顶红', 32, 0], ['雀黄朱顶红', 3, 0],
-    ['白百合', 101, 1], ['黄百合', 28, 0], ['灿黄百合', 6, 0], ['青百合', 26, 0], ['紫霞百合', 7, 0], ['黑绒百合', 2, 0],
-    ['黄小丽花', 22, 0], ['青小丽花', 6, 0],
-    ['紫大花马齿苋', 1, 0], ['白大花马齿苋', 5, 3],
-    ['白百子莲', 1, 0], ['蓝百子莲', 1, 7],
-    ['粉紫罗兰', 5, 0], ['青紫罗兰', 5, 0], ['紫罗兰', 20, 4],
-    ['橙美人蕉', 10, 0],
-    ['白风铃草', 14, 3], ['青风铃草', 10, 0],
-  ];
-  for (const [id, plant, bud] of entries) {
-    putStock(g, id, 'plant', plant);
-    putStock(g, id, 'bud', bud);
-    g.album.push(id);
-  }
-}
-
-function reconstructed23Fields(): Field[] {
-  const fields: Field[] = [];
-  for (let i = 0; i < 8; i += 1) {
-    fields.push({ id: `L${i + 1}`, name: `左${i + 1}`, x: 1, y: 1 + i * 5, w: 17, h: i === 7 ? 5 : 4, locked: false });
-  }
-  for (let i = 0; i < 15; i += 1) {
-    fields.push({ id: `R${i + 1}`, name: `右${i + 1}`, x: 19, y: 1 + i * 3, w: 21, h: 2, locked: false });
-  }
-  return fields;
-}
 
 function emptyGarden(formation: Formation = 'optimal'): Garden {
   const g = fresh().garden;
@@ -118,14 +85,14 @@ function assertAllPartitionsValid(g: Garden, layout: Layout, groups: ReturnType<
 }
 
 describe('第四阶段：每日规划性能缓存与不同花种两列隔离分区混种', () => {
-  it('场景1 & 2：重建23块田与 big24（942 株）分区混种提升种植与日产、严格守恒且通过校验', () => {
+  it('场景1 & 2：重建23块田与 big24（945 株）分区混种提升种植与日产、严格守恒且通过校验', () => {
     for (const [label, fields] of [
       ['reconstructed23', reconstructed23Fields()],
       ['big24', makePresetGardenFields('big24').fields],
     ] as const) {
       const g = emptyGarden('optimal');
       g.fields = fields.map((f) => ({ ...f }));
-      reconstructed942Stock(g);
+      synthetic945Stock(g);
       clearPlanCache();
       const plan = planGarden(g, 'initial')[0]!;
       expect(() => applyPlan(g, plan), label).not.toThrow();
@@ -305,7 +272,7 @@ describe('第四阶段：每日规划性能缓存与不同花种两列隔离分�
     }
   });
 
-  it('场景10：分区混种田满载时，每日新增繁育需求仍可按预算回收生产位', () => {
+  it('场景10：分区混种田满载时，每日新增繁育需求仍可回收生产位', () => {
     const f: Field = { id: 'f12', name: '分区满载田', x: 1, y: 1, w: 12, h: 2, locked: false };
     const g = emptyGarden('rows');
     g.budget = 3;
@@ -326,7 +293,7 @@ describe('第四阶段：每日规划性能缓存与不同花种两列隔离分�
     expect(() => applyPlan(g, plan)).not.toThrow();
     expect(plan.groups.some((grp) => grp.child === '灿黄百合')).toBe(true);
     const cost = plan.steps.filter((s) => s.kind === 'move' || s.kind === 'remove').length;
-    expect(cost).toBeLessThanOrEqual(g.budget);
+    expect(inspectGarden(g, plan).metrics.moves).toBe(cost);
   });
 
   it('场景11, 12 & 13：全状态缓存命中极速、同总量不同花色必须失效、调用方修改返回对象不污染缓存', () => {
@@ -360,7 +327,7 @@ describe('第四阶段：每日规划性能缓存与不同花种两列隔离分�
     expect(pDiff.groups.length).toBeGreaterThanOrEqual(4);
     expect(p1[0]!.groups.length).toBe(0);
 
-    // 图鉴、锁定、预算、策略变化均须失效
+    // 图鉴、锁定、策略变化均须失效
     const gAlbum = { ...gDiff, album: ['炽橙向日葵'] };
     const pAlbum = planGarden(gAlbum, 'initial')[0]!;
     expect(pAlbum.summary?.coveredUnlocked).toBe(0);

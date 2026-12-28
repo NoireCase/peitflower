@@ -480,7 +480,7 @@ export function computePlanExcluded(
         : 'unpaired';
     for (const stage of ['plant', 'bud'] as const) {
       const qty = amt[stage];
-      if (qty > 0) out.push({ id, stage, qty, reason });
+      if (qty > 0) out.push({ id, stage, qty, reason: stage === 'bud' && quality(id) === 'gold' ? 'capacity' : reason });
     }
   }
 

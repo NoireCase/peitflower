@@ -1,13 +1,31 @@
 import { useMemo, useState } from 'react';
-import { ClipboardPaste, Gift, Minus, Plus, ScanSearch, Search, Sparkles, X } from 'lucide-react';
+import {
+  BookOpen,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  ClipboardPaste,
+  FlaskConical,
+  Gift,
+  Minus,
+  MoreHorizontal,
+  Plus,
+  ScanSearch,
+  Search,
+  SlidersHorizontal,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import { flowers, isTerminalFlower, quality, stages, today } from './data';
 import { parseText, record } from './store';
 import type { Item, Stage } from './model';
 import { Bloom, type Props } from './ui';
 import { SharePanel } from './SharePanel';
 import { FlowerScanPanel } from './FlowerScanPanel';
+import { FlowerDetailModal, RecipeCatalog } from './Library';
 import { Planner } from './Planner';
 import { loadStockView, saveStockView, type StockViewPrefs } from './stockView';
+import { loadViewPrefs, patchViewPrefs } from './viewPrefs';
 import './records.css';
 
 const SPECIES_LIST: string[] = Array.from(new Set(flowers.map((f) => f.species)));
@@ -21,10 +39,23 @@ function stockStorage(): Storage | null {
   }
 }
 
-export function Stock({ s, update, notify }: Props) {
+export type StockProps = Props & {
+  defaultTab?: 'stock' | 'recipes';
+};
+
+export function Stock({ s, update, notify, defaultTab = 'stock' }: StockProps) {
   const g = s.garden;
-  const [species, setSpecies] = useState<string>('全部');
+  const isDesktop = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+  const [tab, setTab] = useState<'stock' | 'recipes'>(defaultTab);
+  const [recipeSpecies, setRecipeSpecies] = useState<string>('全部');
   const [query, setQuery] = useState('');
+  const [onlyInBag, setOnlyInBag] = useState(false);
+  const [onlyMissing, setOnlyMissing] = useState(false);
+  const [expandedSpecies, setExpandedSpecies] = useState<Set<string>>(
+    () => new Set(loadViewPrefs(stockStorage()).expandedSpecies),
+  );
+  const [expandAll, setExpandAll] = useState(false);
+  const [detailFlowerId, setDetailFlowerId] = useState<string | null>(null);
   const [view, setView] = useState<StockViewPrefs>(() => loadStockView(stockStorage()));
   const onlyOwned = view.onlyOwned;
   const showSeeds = view.showSeeds;
@@ -36,11 +67,16 @@ export function Stock({ s, update, notify }: Props) {
     });
   };
   const [panel, setPanel] = useState<'none' | 'paste' | 'share' | 'sell' | 'scan'>('none');
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [cardMenuId, setCardMenuId] = useState<string | null>(null);
 
   const [pasteText, setPasteText] = useState('');
   const [sellFlower, setSellFlower] = useState(flowers[0]?.id ?? '');
   const [sellStage, setSellStage] = useState<Stage>('plant');
   const [sellQty, setSellQty] = useState(1);
+
+  const albumSet = useMemo(() => new Set(g.album), [g.album]);
 
   const plantedByFlower = useMemo(() => {
     const map = new Map<string, number>();
@@ -54,32 +90,116 @@ export function Stock({ s, update, notify }: Props) {
   const totals = useMemo(() => {
     let bagTotal = 0;
     let fieldTotal = 0;
-    let kinds = 0;
+    let unlocked = 0;
     for (const f of flowers) {
       const row = g.stock[f.id];
       const bag = row ? row.seed + row.seedling + row.bud + row.plant : 0;
       const fld = plantedByFlower.get(f.id) ?? 0;
       bagTotal += bag;
       fieldTotal += fld;
-      if (bag + fld > 0) kinds += 1;
+      if (albumSet.has(f.id)) unlocked += 1;
     }
-    return { bagTotal, fieldTotal, kinds };
-  }, [g.stock, plantedByFlower]);
+    return { bagTotal, fieldTotal, unlocked, total: flowers.length };
+  }, [g.stock, plantedByFlower, albumSet]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return flowers.filter((f) => {
-      if (species !== '全部' && f.species !== species) return false;
       if (q && !f.id.toLowerCase().includes(q) && !f.species.toLowerCase().includes(q)) return false;
-      if (onlyOwned) {
-        const row = g.stock[f.id];
-        const bag = row ? row.seed + row.seedling + row.bud + row.plant : 0;
-        const fld = plantedByFlower.get(f.id) ?? 0;
-        if (bag + fld === 0) return false;
-      }
+      const row = g.stock[f.id];
+      const bag = row ? row.seed + row.seedling + row.bud + row.plant : 0;
+      const fld = plantedByFlower.get(f.id) ?? 0;
+      if (onlyInBag && bag === 0) return false;
+      if (onlyMissing && albumSet.has(f.id)) return false;
+      if (onlyOwned && bag + fld === 0) return false;
       return true;
     });
-  }, [species, query, onlyOwned, g.stock, plantedByFlower]);
+  }, [query, onlyOwned, onlyInBag, onlyMissing, g.stock, plantedByFlower, albumSet]);
+
+  const speciesGroups = useMemo(() => {
+    const map = new Map<string, typeof flowers>();
+    for (const fl of filtered) {
+      const list = map.get(fl.species) ?? [];
+      list.push(fl);
+      map.set(fl.species, list);
+    }
+    return SPECIES_LIST.filter((sp) => map.has(sp)).map((sp) => {
+      const items = map.get(sp)!;
+      const allInSpecies = flowers.filter((f) => f.species === sp);
+      const unlockedInSpecies = allInSpecies.filter((f) => albumSet.has(f.id)).length;
+      let bagSum = 0;
+      let plantSum = 0;
+      let budSum = 0;
+      let fieldSum = 0;
+      for (const fl of items) {
+        const row = g.stock[fl.id];
+        if (row) {
+          bagSum += row.seed + row.seedling + row.bud + row.plant;
+          plantSum += row.plant;
+          budSum += row.bud;
+        }
+        fieldSum += plantedByFlower.get(fl.id) ?? 0;
+      }
+      const rep = items.find((fl) => (plantedByFlower.get(fl.id) ?? 0) > 0) ?? items[0]!;
+      return {
+        species: sp,
+        items,
+        bagSum,
+        plantSum,
+        budSum,
+        fieldSum,
+        unlockedInSpecies,
+        totalInSpecies: allInSpecies.length,
+        repId: rep.id,
+      };
+    });
+  }, [filtered, g.stock, plantedByFlower, albumSet]);
+
+  const autoExpand = Boolean(query.trim()) || onlyInBag || onlyMissing || expandAll;
+  const activeFilterCount = Number(onlyMissing) + Number(onlyInBag) + Number(onlyOwned) + Number(showSeeds);
+
+  const persistExpanded = (next: Set<string>) => {
+    patchViewPrefs(stockStorage(), { expandedSpecies: [...next] });
+  };
+
+  const toggleSpecies = (sp: string) => {
+    if (autoExpand && expandAll) {
+      const next = new Set(speciesGroups.map((gr) => gr.species));
+      next.delete(sp);
+      setExpandAll(false);
+      setExpandedSpecies(next);
+      persistExpanded(next);
+      return;
+    }
+    setExpandedSpecies((prev) => {
+      const next = new Set(prev);
+      if (next.has(sp)) next.delete(sp);
+      else next.add(sp);
+      persistExpanded(next);
+      return next;
+    });
+  };
+
+  const toggleExpandAll = () => {
+    if (expandAll) {
+      const emptySet = new Set<string>();
+      setExpandAll(false);
+      setExpandedSpecies(emptySet);
+      persistExpanded(emptySet);
+    } else {
+      const allSet = new Set(speciesGroups.map((gr) => gr.species));
+      setExpandAll(true);
+      setExpandedSpecies(allSet);
+      persistExpanded(allSet);
+    }
+  };
+
+  const resetFilters = () => {
+    setOnlyMissing(false);
+    setOnlyInBag(false);
+    setQuery('');
+    updateView({ onlyOwned: false, showSeeds: false });
+  };
 
   const pastePreview = useMemo(() => {
     if (!pasteText.trim()) return { items: [] as Item[], errors: [] as string[] };
@@ -144,57 +264,251 @@ export function Stock({ s, update, notify }: Props) {
     }
   };
 
+  const openQuickSell = (id: string) => {
+    const row = g.stock[id];
+    const preferredStage: Stage =
+      row && row.plant > 0 ? 'plant' : row && row.bud > 0 ? 'bud' : row && row.seed > 0 ? 'seed' : 'seedling';
+    setSellFlower(id);
+    setSellStage(preferredStage);
+    setSellQty(1);
+    setCardMenuId(null);
+    setPanel('sell');
+  };
+
   const visibleStages: Stage[] = showSeeds ? STAGES : ['plant', 'bud'];
 
   return (
     <div className="pfbg">
+      {/* 第 1 行：标题 + 浅色单行摘要 + 页签 */}
       <header className="pfbg-head">
         <div className="pfbg-title">
-          <h1>背包</h1>
-          <div className="pfbg-pills">
-            <span>{totals.kinds} 种</span>
-            <span>包里 {totals.bagTotal}</span>
-            <span>田间 {totals.fieldTotal}</span>
-          </div>
+          <h1>背包与图鉴</h1>
+          <span className="pfbg-summary-line">
+            图鉴 {totals.unlocked}/{totals.total} · 包里 {totals.bagTotal} · 田间 {totals.fieldTotal}
+          </span>
         </div>
 
-        <div className="pfbg-actions">
+        <div className="pfbg-tabs" role="tablist" aria-label="背包与配方切换">
           <button
             type="button"
-            className={panel === 'scan' ? 'is-active' : undefined}
-            onClick={() => setPanel(panel === 'scan' ? 'none' : 'scan')}
+            role="tab"
+            aria-selected={tab === 'stock'}
+            className={tab === 'stock' ? 'is-active' : undefined}
+            onClick={() => {
+              setTab('stock');
+              setFilterOpen(false);
+              setMoreOpen(false);
+            }}
           >
-            <ScanSearch size={14} />
-            识图读取
+            <BookOpen size={14} />
+            花朵库存与图鉴
           </button>
           <button
             type="button"
-            className={panel === 'paste' ? 'is-active' : undefined}
-            onClick={() => setPanel(panel === 'paste' ? 'none' : 'paste')}
+            role="tab"
+            aria-selected={tab === 'recipes'}
+            className={tab === 'recipes' ? 'is-active' : undefined}
+            onClick={() => {
+              setTab('recipes');
+              setFilterOpen(false);
+              setMoreOpen(false);
+            }}
           >
-            <ClipboardPaste size={14} />
-            批量文本
-          </button>
-          <button
-            type="button"
-            className={panel === 'share' ? 'is-active' : undefined}
-            onClick={() => setPanel(panel === 'share' ? 'none' : 'share')}
-          >
-            <Sparkles size={14} />
-            分享码
-          </button>
-          <button
-            type="button"
-            className={panel === 'sell' ? 'is-active' : undefined}
-            onClick={() => setPanel(panel === 'sell' ? 'none' : 'sell')}
-          >
-            <Gift size={14} />
-            出售与赠送
+            <FlaskConical size={14} />
+            杂交配方表
           </button>
         </div>
       </header>
 
-      {panel === 'scan' && (
+      {/* 第 2 行：统一紧凑工具行 */}
+      <div className="pfbg-toolbar">
+        <div className="pfbg-toolbar-left">
+          <label className="pfbg-search">
+            <Search size={14} />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="搜花名…"
+            />
+          </label>
+
+          {tab === 'recipes' ? (
+            <select
+              className="pfbg-species-select"
+              aria-label="按花系筛选配方"
+              value={recipeSpecies}
+              onChange={(e) => setRecipeSpecies(e.target.value)}
+            >
+              <option value="全部">全部花系</option>
+              {SPECIES_LIST.map((sp) => (
+                <option key={sp} value={sp}>{sp}</option>
+              ))}
+            </select>
+          ) : (
+            <>
+              <div className="pfbg-pop-wrap">
+                <button
+                  type="button"
+                  className={`pfbg-pop-trigger${activeFilterCount > 0 ? ' is-on' : ''}`}
+                  aria-expanded={filterOpen}
+                  onClick={() => {
+                    setFilterOpen((v) => !v);
+                    setMoreOpen(false);
+                  }}
+                >
+                  <SlidersHorizontal size={13} />
+                  <span>筛选</span>
+                  {activeFilterCount > 0 && <em className="pfbg-badge-count">{activeFilterCount}</em>}
+                  <ChevronDown size={13} />
+                </button>
+                {filterOpen && (
+                  <>
+                    <div className="pfbg-pop-backdrop" onClick={() => setFilterOpen(false)} />
+                    <div className="pfbg-pop-menu" role="menu" aria-label="筛选条件">
+                      <button
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={onlyMissing}
+                        className="pfbg-pop-item"
+                        onClick={() => setOnlyMissing((v) => !v)}
+                      >
+                        <span>未收集</span>
+                        {onlyMissing && <Check size={14} className="pfbg-pop-check" />}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={onlyInBag}
+                        className="pfbg-pop-item"
+                        onClick={() => setOnlyInBag((v) => !v)}
+                      >
+                        <span>包里有货</span>
+                        {onlyInBag && <Check size={14} className="pfbg-pop-check" />}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={onlyOwned}
+                        className="pfbg-pop-item"
+                        onClick={() => updateView({ onlyOwned: !onlyOwned })}
+                      >
+                        <span>仅看持有</span>
+                        {onlyOwned && <Check size={14} className="pfbg-pop-check" />}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={showSeeds}
+                        className="pfbg-pop-item"
+                        onClick={() => updateView({ showSeeds: !showSeeds })}
+                      >
+                        <span>显示种子/花苗</span>
+                        {showSeeds && <Check size={14} className="pfbg-pop-check" />}
+                      </button>
+                      {!query.trim() && !onlyInBag && !onlyMissing && (
+                        <>
+                          <div className="pfbg-pop-sep" />
+                          <button
+                            type="button"
+                            className="pfbg-pop-item"
+                            onClick={() => {
+                              toggleExpandAll();
+                              setFilterOpen(false);
+                            }}
+                          >
+                            <span>{expandAll ? '全部收起' : '全部展开'}</span>
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+              {activeFilterCount > 0 && (
+                <button type="button" className="pfbg-reset-link" onClick={resetFilters}>
+                  重置
+                </button>
+              )}
+            </>
+          )}
+        </div>
+
+        {tab === 'stock' && (
+          <div className="pfbg-toolbar-right">
+            <button
+              type="button"
+              className={`primary pfbg-sync-btn${panel === 'scan' ? ' is-active' : ''}`}
+              onClick={() => {
+                setPanel(panel === 'scan' ? 'none' : 'scan');
+                setMoreOpen(false);
+              }}
+            >
+              <ScanSearch size={14} />
+              {isDesktop ? '识图同步' : '识图读取'}
+            </button>
+            <div className="pfbg-pop-wrap">
+              <button
+                type="button"
+                className={`pfbg-pop-trigger${panel === 'paste' || panel === 'share' || panel === 'sell' ? ' is-on' : ''}`}
+                aria-expanded={moreOpen}
+                onClick={() => {
+                  setMoreOpen((v) => !v);
+                  setFilterOpen(false);
+                }}
+              >
+                <span>更多</span>
+                <ChevronDown size={13} />
+              </button>
+              {moreOpen && (
+                <>
+                  <div className="pfbg-pop-backdrop" onClick={() => setMoreOpen(false)} />
+                  <div className="pfbg-pop-menu is-right" role="menu" aria-label="更多库存操作">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pfbg-pop-item"
+                      onClick={() => {
+                        setPanel(panel === 'paste' ? 'none' : 'paste');
+                        setMoreOpen(false);
+                      }}
+                    >
+                      <ClipboardPaste size={14} />
+                      <span>批量文本盘点</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pfbg-pop-item"
+                      onClick={() => {
+                        setPanel(panel === 'share' ? 'none' : 'share');
+                        setMoreOpen(false);
+                      }}
+                    >
+                      <Sparkles size={14} />
+                      <span>分享码导入</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pfbg-pop-item"
+                      onClick={() => {
+                        setPanel(panel === 'sell' ? 'none' : 'sell');
+                        setMoreOpen(false);
+                      }}
+                    >
+                      <Gift size={14} />
+                      <span>出售与赠送</span>
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {tab === 'stock' && panel === 'scan' && (
         <FlowerScanPanel
           s={s}
           update={update}
@@ -203,7 +517,7 @@ export function Stock({ s, update, notify }: Props) {
         />
       )}
 
-      {panel === 'paste' && (
+      {tab === 'stock' && panel === 'paste' && (
         <section className="pfbg-panel">
           <div className="pfbg-panel-head">
             <h2>批量文本盘点</h2>
@@ -230,7 +544,7 @@ export function Stock({ s, update, notify }: Props) {
         </section>
       )}
 
-      {panel === 'share' && (
+      {tab === 'stock' && panel === 'share' && (
         <section className="pfbg-panel">
           <div className="pfbg-panel-head">
             <h2>分享码导入</h2>
@@ -249,7 +563,7 @@ export function Stock({ s, update, notify }: Props) {
         </section>
       )}
 
-      {panel === 'sell' && (
+      {tab === 'stock' && panel === 'sell' && (
         <section className="pfbg-panel">
           <div className="pfbg-panel-head">
             <h2>出售 / 赠送扣除</h2>
@@ -282,115 +596,196 @@ export function Stock({ s, update, notify }: Props) {
         </section>
       )}
 
-      <div className="pfbg-filter-bar">
-        <div className="pfbg-species">
-          <button
-            type="button"
-            className={species === '全部' ? 'is-active' : undefined}
-            onClick={() => setSpecies('全部')}
-          >
-            全部
-          </button>
-          {SPECIES_LIST.map((sp) => (
-            <button
-              key={sp}
-              type="button"
-              className={species === sp ? 'is-active' : undefined}
-              onClick={() => setSpecies(sp)}
-            >
-              {sp}
-            </button>
-          ))}
-        </div>
+      {tab === 'recipes' ? (
+        <RecipeCatalog s={s} update={update} notify={notify} species={recipeSpecies} query={query} />
+      ) : speciesGroups.length === 0 ? (
+        <div className="pfbg-empty">没有符合条件的花朵，可调整筛选或点「识图同步」。</div>
+      ) : (
+        <div className="pfbg-groups">
+          {speciesGroups.map((group) => {
+            const isOpen = autoExpand || expandedSpecies.has(group.species);
+            const allCollected = group.unlockedInSpecies >= group.totalInSpecies;
+            return (
+              <section key={group.species} className={`pfbg-group${isOpen ? ' is-open' : ''}`}>
+                <button
+                  type="button"
+                  className="pfbg-group-head"
+                  aria-expanded={isOpen}
+                  onClick={() => toggleSpecies(group.species)}
+                >
+                  <span className="pfbg-group-bloom">
+                    <Bloom id={group.repId} size={28} />
+                  </span>
+                  <strong className="pfbg-group-name">{group.species}</strong>
+                  <span className={`pfbg-group-album${allCollected ? ' is-full' : ''}`}>
+                    已收 {group.unlockedInSpecies}/{group.totalInSpecies}
+                  </span>
+                  <span className="pfbg-group-stats">
+                    <span className={`pfbg-stat-bag${group.bagSum > 0 ? ' is-has' : ''}`}>
+                      包里 {group.bagSum}
+                      {group.bagSum > 0 && (group.plantSum > 0 || group.budSum > 0)
+                        ? ` · 株${group.plantSum} 苞${group.budSum}`
+                        : ''}
+                    </span>
+                    <span className="pfbg-stat-field">田间 {group.fieldSum}</span>
+                  </span>
+                  <ChevronDown size={16} className={`pfbg-chev${isOpen ? ' is-open' : ''}`} />
+                </button>
 
-        <div className="pfbg-filter-right">
-          <label className="pfbg-toggle">
-            <input
-              type="checkbox"
-              checked={onlyOwned}
-              onChange={(e) => updateView({ onlyOwned: e.target.checked })}
-            />
-            仅看持有
-          </label>
-          <label className="pfbg-toggle">
-            <input
-              type="checkbox"
-              checked={showSeeds}
-              onChange={(e) => updateView({ showSeeds: e.target.checked })}
-            />
-            种子/花苗
-          </label>
-          <label className="pfbg-search">
-            <Search size={14} />
-            <input
-              type="search"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜花名…"
-            />
-          </label>
-        </div>
-      </div>
+                {isOpen && (
+                  <div className="pfbg-grid">
+                    {group.items.map((fl) => {
+                      const row = g.stock[fl.id] ?? { seed: 0, seedling: 0, bud: 0, plant: 0 };
+                      const bagSum = row.seed + row.seedling + row.bud + row.plant;
+                      const fld = plantedByFlower.get(fl.id) ?? 0;
+                      const q = quality(fl.id);
+                      const term = isTerminalFlower(fl.id);
+                      const unlocked = albumSet.has(fl.id);
+                      const menuOpen = cardMenuId === fl.id;
+                      return (
+                        <article
+                          key={fl.id}
+                          className={`pfbg-slot${bagSum > 0 ? ' is-in-bag' : ''}${!unlocked ? ' is-locked' : ''}`}
+                        >
+                          {/* 第 1 层：身份 */}
+                          <div className="pfbg-slot-top">
+                            <button
+                              type="button"
+                              className="pfbg-bloom-wrap"
+                              onClick={() => setDetailFlowerId(fl.id)}
+                              title={`查看「${fl.id}」的杂交配方与目标设置`}
+                            >
+                              <Bloom id={fl.id} size={40} />
+                            </button>
+                            <div className="pfbg-slot-name-wrap">
+                              <button
+                                type="button"
+                                className="pfbg-name-btn"
+                                onClick={() => setDetailFlowerId(fl.id)}
+                                title="点击查看配方"
+                              >
+                                {fl.id}
+                              </button>
+                              {(term || !unlocked) && (
+                                <div className="pfbg-slot-tags">
+                                  {term && <em className={`pfbg-q is-${q}`}>{q === 'gold' ? '金' : '紫'}</em>}
+                                  {!unlocked && <em className="pfbg-q is-miss">未收</em>}
+                                </div>
+                              )}
+                            </div>
+                            <div className="pfbg-card-menu-wrap">
+                              <button
+                                type="button"
+                                className="pfbg-more-btn"
+                                aria-label={`${fl.id} 更多操作`}
+                                aria-expanded={menuOpen}
+                                onClick={() => setCardMenuId(menuOpen ? null : fl.id)}
+                              >
+                                <MoreHorizontal size={16} />
+                              </button>
+                              {menuOpen && (
+                                <>
+                                  <div className="pfbg-pop-backdrop" onClick={() => setCardMenuId(null)} />
+                                  <div className="pfbg-pop-menu is-right is-compact" role="menu">
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      className="pfbg-pop-item"
+                                      onClick={() => {
+                                        setCardMenuId(null);
+                                        setDetailFlowerId(fl.id);
+                                      }}
+                                    >
+                                      <FlaskConical size={13} />
+                                      <span>查看配方</span>
+                                    </button>
+                                    {bagSum > 0 && (
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        className="pfbg-pop-item"
+                                        onClick={() => openQuickSell(fl.id)}
+                                      >
+                                        <Gift size={13} />
+                                        <span>出售 / 赠送</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                </>
+                              )}
+                            </div>
+                          </div>
 
-      <div className="pfbg-grid">
-        {filtered.map((fl) => {
-          const row = g.stock[fl.id] ?? { seed: 0, seedling: 0, bud: 0, plant: 0 };
-          const bagSum = row.seed + row.seedling + row.bud + row.plant;
-          const fld = plantedByFlower.get(fl.id) ?? 0;
-          const q = quality(fl.id);
-          const term = isTerminalFlower(fl.id);
-          return (
-            <article key={fl.id} className={`pfbg-slot${bagSum + fld > 0 ? ' is-owned' : ''}`}>
-              <div className="pfbg-slot-top">
-                <span className="pfbg-bloom-wrap">
-                  <Bloom id={fl.id} size={36} />
-                </span>
-                <div className="pfbg-slot-meta">
-                  <div className="pfbg-slot-name">
-                    <strong>{fl.id}</strong>
-                    {term && <em className={`pfbg-q is-${q}`}>{q === 'gold' ? '金' : '紫'}</em>}
+                          {/* 第 2 层：状态（单行） */}
+                          <div className="pfbg-slot-status">
+                            <span className="pfbg-status-text">
+                              <b className={bagSum > 0 ? 'is-bag-has' : undefined}>包里 {bagSum}</b>
+                              <i aria-hidden="true">·</i>
+                              <span>田间 {fld}</span>
+                            </span>
+                            <button
+                              type="button"
+                              className="pfbg-recipe-link"
+                              onClick={() => setDetailFlowerId(fl.id)}
+                            >
+                              配方
+                              <ChevronRight size={12} />
+                            </button>
+                          </div>
+
+                          {/* 第 3 层：数量步进操作 */}
+                          <div className="pfbg-stage-list">
+                            {visibleStages.map((st) => (
+                              <div key={st} className="pfbg-stage-row">
+                                <span>{stages[st]}</span>
+                                <div className="pfbg-stepper">
+                                  <button
+                                    type="button"
+                                    aria-label={`减少 ${fl.id}${stages[st]}`}
+                                    disabled={row[st] <= 0}
+                                    onClick={() => setExactStock(fl.id, st, row[st] - 1)}
+                                  >
+                                    <Minus size={12} />
+                                  </button>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={9999}
+                                    aria-label={`${fl.id}${stages[st]}数量`}
+                                    value={row[st]}
+                                    onChange={(e) => setExactStock(fl.id, st, Number(e.target.value) || 0)}
+                                  />
+                                  <button
+                                    type="button"
+                                    aria-label={`增加 ${fl.id}${stages[st]}`}
+                                    onClick={() => setExactStock(fl.id, st, row[st] + 1)}
+                                  >
+                                    <Plus size={12} />
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </article>
+                      );
+                    })}
                   </div>
-                  <span className="pfbg-field-count">田间 {fld}</span>
-                </div>
-                <span className="pfbg-total-badge">{bagSum}</span>
-              </div>
+                )}
+              </section>
+            );
+          })}
+        </div>
+      )}
 
-              <div className="pfbg-stage-list">
-                {visibleStages.map((st) => (
-                  <div key={st} className="pfbg-stage-row">
-                    <span>{stages[st]}</span>
-                    <div className="pfbg-stepper">
-                      <button
-                        type="button"
-                        aria-label={`减少 ${fl.id}${stages[st]}`}
-                        disabled={row[st] <= 0}
-                        onClick={() => setExactStock(fl.id, st, row[st] - 1)}
-                      >
-                        <Minus size={11} />
-                      </button>
-                      <input
-                        type="number"
-                        min={0}
-                        max={9999}
-                        aria-label={`${fl.id}${stages[st]}数量`}
-                        value={row[st]}
-                        onChange={(e) => setExactStock(fl.id, st, Number(e.target.value) || 0)}
-                      />
-                      <button
-                        type="button"
-                        aria-label={`增加 ${fl.id}${stages[st]}`}
-                        onClick={() => setExactStock(fl.id, st, row[st] + 1)}
-                      >
-                        <Plus size={11} />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </article>
-          );
-        })}
-      </div>
+      {detailFlowerId && (
+        <FlowerDetailModal
+          s={s}
+          update={update}
+          notify={notify}
+          flowerId={detailFlowerId}
+          onClose={() => setDetailFlowerId(null)}
+        />
+      )}
     </div>
   );
 }

@@ -3,7 +3,7 @@ import { fresh, modes, quality, today } from '../src/data';
 import { currentGroups } from '../src/inspection';
 import type { Field, Plan, Policy, Save } from '../src/model';
 import { hasExplicitSpeciesScope, plantCellAllowsWithOverflow } from '../src/zones';
-import { backupInitial, checkpoint, confirmPlan, parseSave, restore } from '../src/store';
+import { backupInitial, checkpoint, confirmPlan, gardenKey, parseSave, restore } from '../src/store';
 
 const PLANT = { id: '炽橙向日葵', stage: 'plant' as const };
 
@@ -202,7 +202,7 @@ test('备份与恢复不覆盖当天快照', () => {
   assert.deepEqual(parseSave(JSON.stringify(restored)), restored);
 });
 
-test('初始调整方案不计入每日移动次数', () => {
+test('初始调整方案照实统计移动次数', () => {
   const s = withField();
   s.garden.budget = 5;
   s.plans = [
@@ -216,10 +216,11 @@ test('初始调整方案不计入每日移动次数', () => {
     },
   ];
   s.selected = 0;
+  s.planKey = gardenKey(s.garden);
   const next = confirmPlan(s);
   const daily = next.history.find((item) => item.date === today());
   if (!daily) throw new Error('缺少今日快照');
-  assert.strictEqual(daily.moves, 0);
+  assert.strictEqual(daily.moves, 1);
   assert.strictEqual(next.garden.layout['2,1']?.id, '炽橙向日葵');
 });
 
@@ -246,6 +247,7 @@ test('确认含 phase 的方案保存 confirmedGroups 并可往返', () => {
     },
   ];
   s.selected = 0;
+  s.planKey = gardenKey(s.garden);
   const next = confirmPlan(s);
   assert.deepEqual(next.garden.confirmedGroups, [group]);
   assert.notStrictEqual(next.garden.confirmedGroups, s.plans[0]?.groups);

@@ -1,7 +1,7 @@
 花田手记 · 星布谷地 — Windows 桌面客户端 0.2.0
 
 启动：双击 Peitflower.exe。
-环境：Windows 10/11 x64；Microsoft Edge WebView2 Runtime（Windows 11 通常已内置）。
+环境：Windows 10（1903 及以上）/ 11 x64；Microsoft Edge WebView2 Runtime（Windows 11 通常已内置）。
 
 这是免安装绿色便携目录，请保持 Peitflower.exe、WebView2Loader.dll 与 recognizer 文件夹在同一目录。
 本版包含完整第 1–4 阶段更新：跨田规则统一、需求匹配分田优化、普通花染色动态均衡生产、
@@ -11,6 +11,7 @@
 识图前请把游戏设为简体中文、16:9 或 16:10 窗口/无边框全屏（不要最小化，识别失败可尝试关闭 HDR），
 在游戏中依次打开：星球建设 → 植物 → 花。多页时先翻到最左页；花朵较少没有滚动条时直接识别一次即可。
 然后在客户端“识图读取”面板点“开始采集”并切回游戏。首次打开时，新手向导第 1 步默认也会显示“识图读取”。
+Windows 10 抓屏时游戏窗口边缘短暂显示系统黄色边框属正常现象（Windows 11 默认隐藏）。
 具体步骤与注意事项见面板内说明。
 
 数据保存在当前 Windows 用户的 WebView 本地存储中，与浏览器网页版的 IndexedDB 不共享；

@@ -47,6 +47,7 @@ const DB_VERSION = 1;
 const STORE_NAME = 'save';
 const RECORD_KEY = 'current';
 const BEFORE_WIZARD = 'before-wizard';
+const BEFORE_REORDER = 'before-reorder';
 
 const STAGE_KEYS: readonly Stage[] = ['seed', 'seedling', 'bud', 'plant'];
 const STAGE_KEY_SET = new Set<string>(STAGE_KEYS);
@@ -1040,6 +1041,34 @@ export function parseSave(json: string): Save {
   return validateSave(raw);
 }
 
+/** 所有恢复入口共用，保留合法旧数据，只丢弃不能验证的建议。 */
+export function withoutStalePlans(s: Save): Save {
+  if (!s.plans.length || (s.planKey !== undefined && s.planKey === gardenKey(s.garden))) return s;
+  const next = { ...s, plans: [], selected: 0, checked: [] };
+  delete next.planKey;
+  return next;
+}
+
+/** 每次选文件都立即撤销旧预览，异步读取只接受最后一次选择。 */
+export function createImportReader() {
+  let sequence = 0;
+  return async (file: Pick<File, 'text'>, display: (value: Save | null) => void, notify: (message: string) => void) => {
+    const id = ++sequence;
+    display(null);
+    try {
+      const parsed = parseImportedSave(await file.text());
+      if (id === sequence) display(parsed);
+    } catch (error) {
+      if (id === sequence) notify(error instanceof Error ? error.message : '存档解析失败');
+    }
+  };
+}
+
+export function parseImportedSave(json: string): Save {
+  return withoutStalePlans(parseSave(json));
+}
+
+
 /* -------------------------------------------------------------------------- */
 /* 文本解析                                                                    */
 /* -------------------------------------------------------------------------- */
@@ -1429,26 +1458,6 @@ function dayMoves(history: Snapshot[], date: string): number {
   return 0;
 }
 
-/** 每日调整预算口径：move 与 remove 都计入，add 不计入；initial 方案不计入每日预算。 */
-function countAdjustmentSteps(plan: Plan): number {
-  let count = 0;
-  for (const step of plan.steps) {
-    if (step.kind === 'move' || step.kind === 'remove') count += 1;
-  }
-  return count;
-}
-
-/**
- * 今日剩余调整预算：设置预算 - 当日已执行调整次数（move+remove）；budget=null 表示不限。
- * 连续确认多份方案时累计扣减；次日历史无当日记录自动恢复预算。
- */
-export function dailyRemainingBudget(s: Save, date: string = today()): number | null {
-  const raw = s.garden.budget;
-  if (raw === null || raw === undefined) return null;
-  const limit = Math.max(0, Math.floor(Number(raw)));
-  if (!Number.isFinite(limit)) return null;
-  return Math.max(0, limit - dayMoves(s.history, date));
-}
 
 function makeSnapshot(garden: Garden, date: string, moves: number): Snapshot {
   const snapshotGarden = clone(garden);
@@ -1625,23 +1634,14 @@ export function confirmPlan(s: Save): Save {
   }
   const plan = s.plans[selected];
   if (!plan) throw new Error('确认方案失败：选中的方案不存在');
-  if (s.planKey !== undefined && s.planKey !== gardenKey(s.garden)) {
+  if (!s.planKey || s.planKey !== gardenKey(s.garden)) {
     throw new Error('确认方案失败：推荐已过期，请重新规划');
   }
 
-  const next = clone(s);
+  const next = plan.phase === 'initial' ? backupInitial(s) : clone(s);
   const date = today();
-  const usedAdjustments = dayMoves(next.history, date);
-  // 初始重排不占用每日预算；日常方案的 move/remove 都计入每日剩余预算校验。
-  const addedAdjustments = plan.phase === 'initial' ? 0 : countAdjustmentSteps(plan);
-  if (plan.phase !== 'initial') {
-    const remaining = dailyRemainingBudget(next, date);
-    if (remaining !== null && addedAdjustments > remaining) {
-      throw new Error(
-        `确认方案失败：超出今日剩余调整预算（剩余 ${remaining}，方案需 ${addedAdjustments}；move/remove 计入，add 不计入）`,
-      );
-    }
-  }
+  const usedMoves = dayMoves(next.history, date);
+  const addedMoves = plan.steps.filter((step) => step.kind === 'move').length;
   const beforeTotal = stockTotal(next.garden);
   const applied = applyPlan(next.garden, clone(plan));
   if (applied === null || typeof applied !== 'object') {
@@ -1652,7 +1652,7 @@ export function confirmPlan(s: Save): Save {
     newGarden.confirmedGroups = clone(plan.groups);
   }
   const afterTotal = stockTotal(newGarden);
-  const cumulativeMoves = usedAdjustments + addedAdjustments;
+  const cumulativeMoves = usedMoves + addedMoves;
   if (!Number.isSafeInteger(cumulativeMoves)) {
     throw new Error('确认方案失败：当日调整次数超出安全整数范围');
   }
@@ -1671,6 +1671,22 @@ export function confirmPlan(s: Save): Save {
   delete next.planKey;
   return next;
 }
+
+/** 确认框之前不写入，提交回调在同一事务内先备份、再覆盖。 */
+export async function executeRecommendation(
+  s: Save,
+  ask: (message: string) => boolean,
+  commit: (next: Save, original?: Save) => Promise<boolean>,
+): Promise<boolean> {
+  const p = s.plans[s.selected];
+  if (!p || !s.planKey || s.planKey !== gardenKey(s.garden)) throw new Error('推荐已过期，请重新规划');
+  if (p.phase === 'initial') {
+    const count = (kind: Step['kind']) => p.steps.filter((step) => step.kind === kind).length;
+    if (!ask(`确认执行全园重排？\n新增 ${count('add')} 株，移动 ${count('move')} 株，回收 ${count('remove')} 株。\n将改变当前布局，执行前会自动保存完整原始存档。`)) return false;
+  }
+  return commit(confirmPlan(s), p.phase === 'initial' ? s : undefined);
+}
+
 
 /**
  * 恢复指定历史快照。恢复前先把当前状态追加为带“恢复前备份”标记的独立快照，
@@ -1729,6 +1745,7 @@ export function changed(s: Save, g: Garden): Save {
 
 let memorySave: string | null = null;
 let memoryBeforeWizard: string | null = null;
+let memoryBeforeReorder: string | null = null;
 
 function hasIndexedDB(): boolean {
   return typeof indexedDB !== 'undefined' && indexedDB !== null;
@@ -1804,7 +1821,7 @@ async function idbRead(key: string): Promise<string | null> {
   }
 }
 
-async function idbWrite(raw: string, original?: string): Promise<void> {
+async function idbWrite(raw: string, original?: string, reorder?: string): Promise<void> {
   const db = await openDatabase();
   try {
     await new Promise<void>((resolve, reject) => {
@@ -1822,6 +1839,7 @@ async function idbWrite(raw: string, original?: string): Promise<void> {
       try {
         const store = transaction.objectStore(STORE_NAME);
         if (original !== undefined) store.put(original, BEFORE_WIZARD);
+        if (reorder !== undefined) store.put(reorder, BEFORE_REORDER);
         store.put(raw, RECORD_KEY);
       } catch (error) {
         transaction.abort();
@@ -1837,26 +1855,31 @@ async function idbWrite(raw: string, original?: string): Promise<void> {
  * 从独立 IndexedDB 数据库读取存档。无数据时返回 fresh()。
  * 在没有 IndexedDB 的运行环境（如纯 Node 测试）退回模块内存存储，保证接口可用。
  */
-export async function load(source: 'current' | 'before-wizard' = 'current'): Promise<Save> {
+export async function load(source: 'current' | 'before-wizard' | 'before-reorder' = 'current'): Promise<Save> {
+  if (source === BEFORE_REORDER) {
+    const raw = storageMode() === 'memory' ? memoryBeforeReorder : await idbRead(BEFORE_REORDER);
+    if (!raw) throw new Error('暂无全园重排前的完整备份');
+    return parseImportedSave(raw);
+  }
   if (source === BEFORE_WIZARD) {
     const original = storageMode() === 'memory' ? memoryBeforeWizard : await idbRead(BEFORE_WIZARD);
     if (!original) throw new Error('暂无重新开园前的完整备份');
-    return parseSave(original);
+    return parseImportedSave(original);
   }
   const mode = storageMode();
   if (mode === 'memory') {
     if (memorySave === null) return fresh();
-    return parseSave(memorySave);
+    return parseImportedSave(memorySave);
   }
   const raw = await idbRead(RECORD_KEY);
   if (raw === null) return fresh();
-  return parseSave(raw);
+  return parseImportedSave(raw);
 }
 
 /**
  * 校验存档后写入独立 IndexedDB 数据库。
  */
-export async function save(s: Save, beforeWizard?: Save): Promise<void> {
+export async function save(s: Save, beforeWizard?: Save, beforeReorder?: Save): Promise<void> {
   const mode = storageMode();
   let raw: string | undefined;
   try {
@@ -1868,10 +1891,13 @@ export async function save(s: Save, beforeWizard?: Save): Promise<void> {
   parseSave(raw);
   const original = beforeWizard && JSON.stringify(beforeWizard);
   if (original !== undefined) parseSave(original);
+  const reorder = beforeReorder && JSON.stringify(beforeReorder);
+  if (reorder !== undefined) parseSave(reorder);
   if (mode === 'memory') {
+    if (reorder !== undefined) memoryBeforeReorder = reorder;
     if (original !== undefined) memoryBeforeWizard = original;
     memorySave = raw;
     return;
   }
-  await idbWrite(raw, original);
+  await idbWrite(raw, original, reorder);
 }

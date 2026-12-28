@@ -29,7 +29,7 @@ import { planGarden } from '../src/placement';
 import { currentGroups, inspectGarden, pendingGroups } from '../src/inspection';
 import { applyPlan, optimize } from '../src/engine';
 import { applyShare } from '../src/share';
-import { backupInitial, confirmPlan, parseSave } from '../src/store';
+import { backupInitial, confirmPlan, gardenKey, parseSave } from '../src/store';
 
 const ROAD = ['18,1', '19,1', '20,1'] as const;
 const TEMPLATES: Template[] = ['auto', 'rows', 'checker', 'dense', 'rare', 'storage'];
@@ -695,7 +695,7 @@ describe('规划与引擎', () => {
     expect(taskFor(buildTasks(applied, plan.groups), lily).current).toBe(plan.groups.length);
   });
 
-  it('11 每日增量加花能继续扩组，并严格遵守移动预算', () => {
+  it('11 每日增量加花能继续扩组，且统计实际调整', () => {
     const g = emptyGarden();
     g.fields = [field('box', '实验田', 1, 1, 17, 4, policy(['百合'], ['百合']))];
     g.mode = 'target';
@@ -716,7 +716,7 @@ describe('规划与引擎', () => {
     expect(dailyPlans.length).toBeGreaterThan(0);
     for (const p of dailyPlans) {
       expect(p.phase).toBe('daily');
-      expect(adjustments(p)).toBeLessThanOrEqual(1);
+      expect(inspectGarden(dailyGarden, p).metrics.moves).toBe(adjustments(p));
     }
     const daily = dailyPlans[0];
     if (!daily) throw new Error('缺少每日方案');
@@ -757,6 +757,7 @@ describe('规划与引擎', () => {
     expect(backed.history.length).toBeGreaterThan(0);
     expect(backed.history.some((h) => JSON.stringify(h.garden) === JSON.stringify(g))).toBe(true);
 
+    backed.planKey = gardenKey(backed.garden);
     const confirmed = confirmPlan(backed);
     expect(backed.garden).toEqual(g);
     const expected = applyPlan(g, plans[0] as Plan);

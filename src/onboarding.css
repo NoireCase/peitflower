@@ -1,18 +1,19 @@
-/* 3 步开园手账向导（.pfow-* 前缀隔离） */
+/* 3 步开园手账向导（.pfow-* 前缀隔离，桌面端严格锁屏无整页滚动） */
 
 .pfow-shell {
   height: 100dvh;
-  overflow-y: auto;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
-  padding-bottom: 32px;
+  padding-bottom: 12px;
 }
 
 .pfow-top {
-  max-width: 1180px;
+  flex: none;
+  max-width: 1240px;
   width: 100%;
   margin: 0 auto;
-  padding: 16px 20px 8px;
+  padding: 12px 20px 6px;
   display: grid;
   grid-template-columns: minmax(150px, 1fr) auto minmax(150px, 1fr);
   align-items: center;
@@ -29,16 +30,16 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 40px;
-  height: 40px;
-  border-radius: 14px;
+  width: 38px;
+  height: 38px;
+  border-radius: 13px;
   background: #FAF7EE;
   box-shadow: 0 3px 10px rgba(74, 70, 59, 0.08);
 }
 
 .pfow-brand strong {
   display: block;
-  font-size: 16px;
+  font-size: 15.5px;
   color: #38352F;
   line-height: 1.2;
 }
@@ -52,7 +53,7 @@
 .pfow-stepper {
   list-style: none;
   margin: 0;
-  padding: 5px 8px;
+  padding: 4px 7px;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -62,12 +63,12 @@
 }
 
 .pfow-stepper li button {
-  min-height: 34px;
-  padding: 0 14px;
+  min-height: 32px;
+  padding: 0 13px;
   border-radius: 999px;
   background: transparent;
   color: #F4F1E5;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 700;
   gap: 6px;
 }
@@ -85,11 +86,11 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 19px;
+  height: 19px;
   border-radius: 50%;
   background: rgba(255, 255, 255, 0.18);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 800;
 }
 
@@ -111,45 +112,53 @@
 }
 
 .pfow-import-btn {
-  min-height: 34px;
-  padding: 0 14px;
+  min-height: 32px;
+  padding: 0 13px;
   font-size: 12.5px;
 }
 
 .pfow-main {
-  max-width: 1180px;
+  flex: 1 1 0;
+  min-height: 0;
+  max-width: 1240px;
   width: 100%;
   margin: 0 auto;
-  padding: 12px 20px 0;
+  padding: 8px 20px 0;
+  display: flex;
+  flex-direction: column;
 }
 
 .pfow-card {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: hidden;
   background: #FAF7EE;
-  border-radius: 28px;
-  padding: 24px 26px;
+  border-radius: 26px;
+  padding: 16px 22px 14px;
   box-shadow: 0 10px 28px rgba(74, 70, 59, 0.08);
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
 }
 
 .pfow-card-head {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 12px;
+  gap: 10px 14px;
 }
 
 .pfow-card-head h1 {
   margin: 0;
-  font-size: 21px;
+  font-size: 19px;
   color: #38352F;
 }
 
 .pfow-scan-chip {
   display: inline-block;
-  margin-top: 6px;
+  margin-top: 4px;
   padding: 2px 10px;
   border-radius: 999px;
   background: #E2DFD2;
@@ -158,30 +167,21 @@
   font-weight: 600;
 }
 
-.pfow-tool-btns {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+.pfow-step1-body {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
 }
 
-.pfow-subbox {
-  background: #EFECE0;
-  border-radius: 20px;
-  padding: 14px;
+.pfow-step3-body {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-}
-
-.pfow-subbox textarea {
-  width: 100%;
-}
-
-.pfow-subbox-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  justify-content: center;
+  padding: 2px 2px 4px;
 }
 
 .pfow-err {
@@ -196,11 +196,12 @@
 }
 
 .pfow-filter {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px;
 }
 
 .pfow-species {
@@ -210,8 +211,8 @@
 }
 
 .pfow-species button {
-  min-height: 29px;
-  padding: 0 11px;
+  min-height: 28px;
+  padding: 0 10px;
   font-size: 12px;
   background: #EFECE0;
 }
@@ -225,7 +226,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 32px;
+  height: 30px;
   padding: 0 12px;
   background: #EFECE0;
   border-radius: 999px;
@@ -241,110 +242,35 @@
 }
 
 .pfow-flower-grid {
+  flex: 1 1 0;
+  min-height: 0;
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  align-content: start;
   gap: 10px;
-  max-height: 340px;
-  overflow-y: scroll;
-  padding: 2px 8px 12px 2px;
+  overflow-y: auto;
+  padding: 2px 6px 8px 2px;
 }
 
 .pfow-scroll-hint {
+  flex: none;
   font-size: 12px;
   color: #948F7E;
   font-weight: 600;
-  margin-top: -8px;
+  margin-top: -6px;
 }
 
 .pfow-scroll-hint strong {
   color: #4A463B;
 }
 
-.pfow-norm-wrap {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.pfow-custom-card {
-  cursor: default;
-}
-
-.pfow-mini-add {
-  min-height: 28px;
-  padding: 0 10px;
-  background: #F0C654;
-  color: #38352F;
-  font-size: 12px;
-  font-weight: 800;
-  white-space: nowrap;
-}
-
-.pfow-field-chips {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.pfow-chips-label {
-  font-size: 12px;
-  font-weight: 700;
-  color: #948F7E;
-}
-
-.pfow-chips-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 7px;
-}
-
-.pfow-field-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 11px;
-  background: #EFECE0;
-  border-radius: 999px;
-  font-size: 12.5px;
-  color: #38352F;
-}
-
-.pfow-field-chip small {
-  color: #7D7868;
-  font-weight: 600;
-}
-
-.pfow-field-chip button {
-  width: 20px;
-  height: 20px;
-  min-height: 20px;
-  padding: 0;
-  background: #FCECE8;
-  color: #C95B48;
-  border-radius: 50%;
-}
-
-.pfow-axis {
-  display: grid;
-  place-items: center;
-  color: rgba(255, 255, 255, 0.9);
-  font-size: 10.5px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-}
-
-.pfow-paint-cell.is-preview {
-  background: rgba(240, 198, 84, 0.55);
-  box-shadow: inset 0 0 0 2px #F0C654;
-}
-
 .pfow-fcard {
   background: #EFECE0;
-  border-radius: 18px;
-  padding: 10px 11px;
+  border-radius: 16px;
+  padding: 9px 11px;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 6px;
 }
 
 .pfow-fcard.is-has {
@@ -389,8 +315,8 @@
 }
 
 .pfow-stepper-mini input {
-  width: 50px;
-  min-height: 26px;
+  width: 48px;
+  min-height: 24px;
   padding: 2px 4px;
   text-align: center;
   font-size: 12.5px;
@@ -405,21 +331,46 @@
   margin: 0;
 }
 
-/* 第 2 步：预设卡 & 草地手绘 */
+/* 第 2 步：顶部开放草地开关 + 左画布右清单分栏 */
+.pfow-step2-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+
+.pfow-boundary-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: #EFECE0;
+  color: #4A463B;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.pfow-boundary-pill.is-on {
+  background: #D7E7BC;
+  color: #3A5420;
+}
+
 .pfow-mode-tabs {
   display: inline-flex;
   gap: 4px;
-  padding: 4px;
+  padding: 3px;
   background: #E2DFD2;
   border-radius: 999px;
 }
 
 .pfow-mode-tabs button {
-  min-height: 32px;
-  padding: 0 14px;
+  min-height: 30px;
+  padding: 0 12px;
   background: transparent;
   color: #5E594C;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 700;
 }
 
@@ -428,19 +379,296 @@
   color: #FAF7EE;
 }
 
+.pfow-map-split {
+  flex: 1 1 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 280px;
+  gap: 14px;
+}
+
+.pfow-map-left {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pfow-left-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-right: 4px;
+}
+
+.pfow-mini-map-box {
+  flex: 1 1 0;
+  min-height: 220px;
+  background: #DCE9C5;
+  border-radius: 20px;
+  padding: 12px;
+  overflow: auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+}
+
+.pfow-mini-map {
+  position: relative;
+  flex: none;
+}
+
+.pfow-mini-field {
+  position: absolute;
+  padding: 2px 4px;
+  border-radius: 6px;
+  background: #FAF7EC;
+  box-shadow: inset 0 0 0 1.5px #9DBF76;
+  color: #38352F;
+  font-size: 9.5px;
+  font-weight: 700;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: opacity 0.14s ease, box-shadow 0.14s ease, background-color 0.14s ease;
+}
+
+.pfow-mini-field span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pfow-mini-field.is-focus {
+  z-index: 3;
+  background: #FFF6D2;
+  box-shadow: inset 0 0 0 2.5px #E4AE3A, 0 0 0 3px rgba(240, 198, 84, 0.35);
+}
+
+.pfow-mini-field.is-dim {
+  opacity: 0.48;
+}
+
+.pfow-map-right {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  background: #EFECE0;
+  border-radius: 20px;
+  overflow: hidden;
+}
+
+.pfow-vlist-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  color: #38352F;
+}
+
+.pfow-batch-btn {
+  min-height: 26px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  font-weight: 700;
+  background: #FAF7EE;
+  color: #4A463B;
+}
+
+.pfow-batch-btn.is-active {
+  background: #38352F;
+  color: #F0C654;
+}
+
+.pfow-batch-box {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  background: #FAF7EE;
+  border-radius: 13px;
+}
+
+.pfow-batch-preset {
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 11.5px;
+  font-weight: 700;
+  background: #D7E7BC;
+  color: #3A5420;
+  border-radius: 10px;
+}
+
+.pfow-batch-prefix {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pfow-batch-prefix input {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 28px;
+  padding: 2px 8px;
+  font-size: 12px;
+  border-radius: 9px;
+}
+
+.pfow-batch-prefix button {
+  min-height: 28px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+
+.pfow-vlist-empty {
+  flex: 1 1 0;
+  display: grid;
+  place-items: center;
+  text-align: center;
+  font-size: 12.5px;
+  color: #948F7E;
+  padding: 16px;
+}
+
+.pfow-field-vlist {
+  flex: 1 1 0;
+  min-height: 0;
+  list-style: none;
+  margin: 0;
+  padding: 0 2px 0 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.pfow-field-vlist li {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 5px;
+  border-radius: 12px;
+  background: #FAF7EE;
+  box-shadow: inset 0 0 0 1.5px transparent;
+}
+
+.pfow-field-vlist li.is-focus {
+  background: #FFF6D2;
+  box-shadow: inset 0 0 0 2px #F0C654;
+}
+
+.pfow-vitem-main {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 28px;
+  padding: 2px 4px;
+  background: transparent;
+  justify-content: flex-start;
+  gap: 6px;
+  border-radius: 8px;
+}
+
+.pfow-vitem-main:hover:not(:disabled) {
+  background: transparent;
+}
+
+.pfow-vitem-no {
+  flex: none;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #E2DFD2;
+  color: #4A463B;
+  font-size: 10.5px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pfow-field-vlist li.is-focus .pfow-vitem-no {
+  background: #F0C654;
+  color: #38352F;
+}
+
+.pfow-vitem-name {
+  flex: 1 1 0;
+  min-width: 0;
+  text-align: left;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #38352F;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pfow-vitem-main small {
+  flex: none;
+  font-size: 11px;
+  color: #7D7868;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.pfow-vitem-icon {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0;
+  border-radius: 8px;
+  background: #EFECE0;
+  color: #5E594C;
+}
+
+.pfow-vitem-icon:hover:not(:disabled) {
+  background: #E2DFD2;
+  color: #38352F;
+}
+
+.pfow-vitem-icon.is-del {
+  background: #FCECE8;
+  color: #C95B48;
+}
+
+.pfow-rename-input {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 26px;
+  padding: 2px 8px;
+  font-size: 12.5px;
+  font-weight: 700;
+  border-radius: 8px;
+  background: #FFFDF8;
+  box-shadow: inset 0 0 0 2px #F0C654;
+}
+
 .pfow-preset-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 10px;
 }
 
 .pfow-preset-card {
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 8px;
-  padding: 16px;
-  border-radius: 20px;
+  gap: 7px;
+  padding: 14px;
+  border-radius: 18px;
   background: #EFECE0;
   text-align: left;
 }
@@ -458,7 +686,7 @@
 }
 
 .pfow-preset-top strong {
-  font-size: 14.5px;
+  font-size: 14px;
   color: #38352F;
 }
 
@@ -473,16 +701,29 @@
 }
 
 .pfow-preset-card > span {
-  font-size: 12.5px;
+  font-size: 12px;
   color: #5E594C;
   font-weight: 500;
+}
+
+.pfow-custom-card {
+  cursor: default;
+}
+
+.pfow-mini-add {
+  min-height: 28px;
+  padding: 0 10px;
+  background: #F0C654;
+  color: #38352F;
+  font-size: 12px;
+  font-weight: 800;
+  white-space: nowrap;
 }
 
 .pfow-custom-dims {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-top: 4px;
+  gap: 6px;
 }
 
 .pfow-custom-dims label {
@@ -493,33 +734,36 @@
 }
 
 .pfow-custom-dims input {
-  width: 58px;
+  width: 52px;
   min-height: 28px;
 }
 
 .pfow-draw-wrap {
+  flex: 1 1 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 .pfow-draw-bar {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
 }
 
 .pfow-draw-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 5px;
 }
 
 .pfow-draw-actions button {
-  min-height: 30px;
-  padding: 0 12px;
+  min-height: 28px;
+  padding: 0 10px;
   font-size: 12px;
 }
 
@@ -529,72 +773,143 @@
 }
 
 .pfow-meadow-canvas {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 0;
   background: #8AB858;
-  border-radius: 22px;
-  padding: 14px;
+  border-radius: 20px;
+  padding: 12px;
   overflow: auto;
-  display: flex;
-  justify-content: center;
+  overscroll-behavior: contain;
   box-shadow: inset 0 4px 12px rgba(56, 82, 24, 0.16);
+}
+
+.pfow-paint-plane {
+  position: relative;
+  margin: 0 auto;
 }
 
 .pfow-paint-grid {
   display: grid;
-  gap: 3px;
-  width: min(100%, 420px);
+  gap: 2px;
   user-select: none;
   touch-action: none;
 }
 
+.pfow-axis {
+  display: grid;
+  place-items: center;
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 9.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
 .pfow-paint-cell {
-  aspect-ratio: 1 / 1;
-  border-radius: 5px;
-  background: rgba(255, 255, 255, 0.24);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.45);
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.22);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.36);
   cursor: pointer;
 }
 
 .pfow-paint-cell:hover {
-  background: rgba(255, 255, 255, 0.48);
+  background: rgba(255, 255, 255, 0.45);
 }
 
 .pfow-paint-cell.is-soil {
   background: #FAF7EC;
+  box-shadow: inset 0 0 0 1.5px #E4B743;
+}
+
+.pfow-paint-cell.is-field-focus {
+  background: #FFF1B8;
+  box-shadow: inset 0 0 0 2px #C97D16;
+}
+
+.pfow-paint-cell.is-field-dim {
+  opacity: 0.48;
+}
+
+.pfow-paint-cell.is-preview {
+  background: rgba(240, 198, 84, 0.6);
   box-shadow: inset 0 0 0 2px #F0C654;
 }
 
-.pfow-boundary-row {
+.pfow-canvas-badge {
+  position: absolute;
+  z-index: 4;
+  min-height: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(56, 53, 47, 0.8);
+  color: #FAF7EE;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.4;
+  transform: translate(1px, -7px);
+  white-space: nowrap;
+  pointer-events: auto;
+}
+
+.pfow-canvas-badge:hover:not(:disabled),
+.pfow-canvas-badge.is-focus {
+  background: #F0C654;
+  color: #38352F;
+  box-shadow: 0 2px 6px rgba(56, 53, 47, 0.25);
+}
+
+.pfow-draw-zoom {
+  position: sticky;
+  bottom: 0;
+  margin-left: auto;
+  width: fit-content;
+  z-index: 6;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 12px 14px;
-  background: #EFECE0;
-  border-radius: 16px;
-  font-size: 13.5px;
-  font-weight: 700;
-  color: #4A463B;
-  cursor: pointer;
+  gap: 3px;
+  padding: 4px 6px;
+  border-radius: 999px;
+  background: rgba(56, 53, 47, 0.9);
+  color: #F4F1E5;
+  box-shadow: 0 4px 14px rgba(56, 53, 47, 0.22);
+}
+
+.pfow-draw-hint {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #E2DFD2;
+  padding: 0 6px 0 4px;
+}
+
+.pfow-draw-zoom button {
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: #F4F1E5;
+}
+
+.pfow-draw-zoom button:hover:not(:disabled) {
+  background: #48443E;
+  color: #fff;
 }
 
 .pfow-foot {
-  position: sticky;
-  bottom: 12px;
-  z-index: 10;
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px 14px;
-  margin: 0 -8px -8px;
-  padding: 12px 18px;
-  background: rgba(250, 247, 238, 0.96);
-  backdrop-filter: blur(6px);
-  border-radius: 20px;
-  box-shadow: 0 -4px 18px rgba(74, 70, 59, 0.08), inset 0 1px 0 rgba(226, 223, 210, 0.8);
+  padding: 10px 16px;
+  background: #EFECE0;
+  border-radius: 18px;
 }
 
 .pfow-foot-info {
-  font-size: 13.5px;
+  font-size: 13px;
   color: #5E594C;
 }
 
@@ -603,67 +918,57 @@
 }
 
 .pfow-cta {
-  min-height: 44px;
-  padding: 0 24px;
-  font-size: 14.5px;
+  min-height: 40px;
+  padding: 0 22px;
+  font-size: 14px;
   font-weight: 800;
 }
 
 .pfow-back {
-  min-height: 40px;
-  padding: 0 18px;
+  min-height: 38px;
+  padding: 0 16px;
 }
 
-@media (max-width: 820px) {
-  .pfow-top {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: space-between;
-  }
-
-  .pfow-stepper {
-    order: 3;
-    width: 100%;
-    justify-content: space-between;
-  }
-
-  .pfow-stepper li button {
-    padding: 0 8px;
-    font-size: 12px;
-  }
-
-  .pfow-card {
-    padding: 16px;
-    border-radius: 22px;
-  }
+.pfow-chips-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: #948F7E;
 }
 
 /* 第 1 步：文本批量粘贴互斥视图 */
 .pfow-paste-pane {
   background: #EFECE0;
-  border-radius: 22px;
-  padding: 18px;
+  border-radius: 20px;
+  padding: 14px 16px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
 .pfow-paste-hint {
   margin: 0;
-  font-size: 13px;
+  font-size: 12.5px;
   color: #5E594C;
   font-weight: 600;
+  line-height: 1.5;
 }
 
 .pfow-paste-pane textarea {
   width: 100%;
-  min-height: 136px;
-  border-radius: 16px;
+  min-height: 120px;
+  border-radius: 14px;
   background: #FAF7EE;
-  padding: 12px 14px;
-  font-size: 14px;
-  line-height: 1.6;
+  padding: 10px 12px;
+  font-size: 13.5px;
+  line-height: 1.55;
   resize: vertical;
+}
+
+.pfow-subbox-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
 }
 
 .pfow-paste-actions {
@@ -683,7 +988,7 @@
 .pfow-paste-chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 7px;
+  gap: 6px;
   max-height: 160px;
   overflow-y: auto;
   padding-right: 4px;
@@ -708,4 +1013,41 @@
 .pfow-paste-chip small {
   color: #7D7868;
   font-weight: 600;
+}
+
+@media (max-width: 820px) {
+  .pfow-shell {
+    height: auto;
+    min-height: 100dvh;
+    overflow-y: auto;
+  }
+
+  .pfow-card {
+    overflow: visible;
+  }
+
+  .pfow-map-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .pfow-map-right {
+    max-height: 260px;
+  }
+
+  .pfow-top {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+  }
+
+  .pfow-stepper {
+    order: 3;
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .pfow-stepper li button {
+    padding: 0 8px;
+    font-size: 12px;
+  }
 }

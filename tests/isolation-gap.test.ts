@@ -1,3 +1,5 @@
+import { policyFor } from '../src/tasks';
+import { currentGroups, inspectGarden } from '../src/inspection';
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fresh } from '../src/data';
@@ -33,6 +35,13 @@ describe('配方隔离必须是真实空格', () => {
   it('花苞或其他品种占用隔离位同样违规', () => {
     for (const [id, stage] of [['白冰凌花', 'bud'], ['红向日葵', 'plant']] as Array<[string, Stage]>) {
       const g = gardenWith([[5, '白冰凌花'], [6, '橙冰凌花'], [7, id, stage], [8, '白冰凌花'], [9, '红冰凌花']]);
+      if (id === '红向日葵') {
+        // 默认田先拒绝整田非法分区。显式允许混种后仍须独立验证同品种配方间隔。
+        expect(currentGroups(g)).toEqual([]);
+        expect(inspectGarden(g).issues.some(i => i.kind === '区域用途冲突')).toBe(true);
+        const field = g.fields[0]!;
+        field.policy = { ...policyFor(g, field), mix: true };
+      }
       const scan = scanRowGaps(g);
       const fn = recipeRuleViolations(g, g.layout).filter((v) => v.kind === 'isolation');
       expect(fn.length > 0).toBe(scan.length > 0);

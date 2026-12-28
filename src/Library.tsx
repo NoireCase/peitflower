@@ -17,7 +17,8 @@ import {
 } from 'lucide-react';
 import { defaultDailyCaps, flowers, isTerminalFlower, modes, quality, stages } from './data';
 import { recipeKey, speciesOf } from './tasks';
-import { changed, load, parseSave, restore } from './store';
+import { changed, load, createImportReader, restore } from './store';
+import { resetTour } from './tour';
 import type { Garden, Mode, Recipe, Save } from './model';
 import { Bloom, type Props } from './ui';
 import './library.css';
@@ -58,58 +59,21 @@ function AttributionFooter() {
 }
 
 /* -------------------------------------------------------------------------- */
-/*                       【万象收藏】：花谱图鉴 + 杂交配方表                   */
+/*                  可复用配方表 & 单花详情弹窗（供背包与图鉴复用）               */
 /* -------------------------------------------------------------------------- */
 
-export type AlbumProps = Props & {
-  defaultTab?: 'album' | 'recipes';
-};
-
-export function Album({ s, update, notify, defaultTab = 'album' }: AlbumProps) {
+export function RecipeCatalog({
+  s,
+  update,
+  notify,
+  species = '全部',
+  query = '',
+}: Pick<Props, 's' | 'update' | 'notify'> & { species?: string; query?: string }) {
   const g = s.garden;
-  const [tab, setTab] = useState<'album' | 'recipes'>(defaultTab);
-  const [filter, setFilter] = useState<'all' | 'unlocked' | 'locked' | 'gold' | 'purple'>('all');
-  const [species, setSpecies] = useState('全部');
-  const [query, setQuery] = useState('');
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-
-  // 新增自定义配方表单
   const [addingRecipe, setAddingRecipe] = useState(false);
   const [rA, setRA] = useState(flowers[0]?.id ?? '');
   const [rB, setRB] = useState(flowers[1]?.id ?? flowers[0]?.id ?? '');
   const [rChild, setRChild] = useState(flowers[0]?.id ?? '');
-
-  const albumSet = useMemo(() => new Set(g.album), [g.album]);
-  const unlockedCount = useMemo(
-    () => flowers.filter((f) => albumSet.has(f.id)).length,
-    [albumSet],
-  );
-
-  const recipesByChild = useMemo(() => {
-    const map = new Map<string, Recipe[]>();
-    for (const r of g.recipes) {
-      if (!isRecipeActive(r, g)) continue;
-      const list = map.get(r.child) ?? [];
-      list.push(r);
-      map.set(r.child, list);
-    }
-    return map;
-  }, [g]);
-
-  const filteredFlowers = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return flowers.filter((f) => {
-      if (species !== '全部' && f.species !== species) return false;
-      if (q && !f.id.toLowerCase().includes(q) && !f.species.toLowerCase().includes(q)) return false;
-      const on = albumSet.has(f.id);
-      const qv = quality(f.id);
-      if (filter === 'unlocked' && !on) return false;
-      if (filter === 'locked' && on) return false;
-      if (filter === 'gold' && qv !== 'gold') return false;
-      if (filter === 'purple' && qv !== 'purple') return false;
-      return true;
-    });
-  }, [species, query, filter, albumSet]);
 
   const filteredRecipes = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -127,11 +91,6 @@ export function Album({ s, update, notify, defaultTab = 'album' }: AlbumProps) {
       return true;
     });
   }, [g.recipes, species, query]);
-
-  const selectedFlower = selectedId ? flowers.find((f) => f.id === selectedId) : undefined;
-  const selectedRecipes = selectedFlower
-    ? g.recipes.filter((r) => r.child === selectedFlower.id)
-    : [];
 
   const toggleRecipe = (key: string) => {
     const nextRecipes = g.recipes.map((r) =>
@@ -175,11 +134,230 @@ export function Album({ s, update, notify, defaultTab = 'album' }: AlbumProps) {
     notify(`已添加配方：${fA.id} × ${fB.id} → ${fC.id}`);
   };
 
-  const setPriorityTarget = (id: string) => {
-    update(changed(s, { ...g, mode: 'target', target: id }));
-    notify(`已将「${id}」设为优先目标`);
-    setSelectedId(null);
+  return (
+    <section className="pflb-recipe-box">
+      <div className="pflb-recipe-head">
+        <span>共 {filteredRecipes.length} 条配方</span>
+        <button
+          type="button"
+          className="primary"
+          onClick={() => setAddingRecipe((v) => !v)}
+        >
+          <Plus size={14} />
+          新增自定义配方
+        </button>
+      </div>
+
+      {addingRecipe && (
+        <div className="pflb-add-recipe">
+          <select value={rA} onChange={(e) => setRA(e.target.value)}>
+            {flowers.map((f) => (
+              <option key={f.id} value={f.id}>{f.id}</option>
+            ))}
+          </select>
+          <span>×</span>
+          <select value={rB} onChange={(e) => setRB(e.target.value)}>
+            {flowers.map((f) => (
+              <option key={f.id} value={f.id}>{f.id}</option>
+            ))}
+          </select>
+          <span>→</span>
+          <select value={rChild} onChange={(e) => setRChild(e.target.value)}>
+            {flowers.map((f) => (
+              <option key={f.id} value={f.id}>{f.id}</option>
+            ))}
+          </select>
+          <button type="button" className="primary" onClick={handleAddRecipe}>
+            添加
+          </button>
+        </div>
+      )}
+
+      <div className="pflb-recipe-list">
+        {filteredRecipes.map((r) => {
+          const rKey = recipeKey(r.a, r.b, r.child);
+          const sp = speciesOf(r.child) || speciesOf(r.a);
+          return (
+            <div key={`${rKey}-${r.status}`} className={`pflb-recipe-row${r.enabled ? '' : ' is-off'}`}>
+              <span className="pflb-r-species">{sp}</span>
+              <div className="pflb-r-formula">
+                <Bloom id={r.a} size={22} />
+                <span>{r.a}</span>
+                <em>×</em>
+                <Bloom id={r.b} size={22} />
+                <span>{r.b}</span>
+                <em>→</em>
+                <Bloom id={r.child} size={22} />
+                <strong>{r.child}</strong>
+              </div>
+              <div className="pflb-r-actions">
+                {r.status === 'custom' && (
+                  <button
+                    type="button"
+                    className="pflb-del-btn"
+                    aria-label="删除自定义配方"
+                    onClick={() => deleteCustomRecipe(rKey)}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`pflb-toggle-pill${r.enabled ? ' is-on' : ''}`}
+                  onClick={() => toggleRecipe(rKey)}
+                >
+                  {r.enabled ? '已启用' : '已停用'}
+                </button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      <AttributionFooter />
+    </section>
+  );
+}
+
+export function FlowerDetailModal({
+  s,
+  update,
+  notify,
+  flowerId,
+  onClose,
+}: Pick<Props, 's' | 'update' | 'notify'> & { flowerId: string; onClose: () => void }) {
+  const g = s.garden;
+  const flower = flowers.find((f) => f.id === flowerId);
+  if (!flower) return null;
+  const albumSet = new Set(g.album);
+  const selectedRecipes = g.recipes.filter((r) => r.child === flower.id);
+  const setPriorityTarget = () => {
+    update(changed(s, { ...g, mode: 'target', target: flower.id }));
+    notify(`已将「${flower.id}」设为优先目标`);
+    onClose();
   };
+
+  return (
+    <div className="pflb-modal-bg" onClick={onClose}>
+      <div
+        className="pflb-modal"
+        role="dialog"
+        aria-modal="true"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <header className="pflb-modal-head">
+          <div className="pflb-modal-title">
+            <Bloom id={flower.id} size={46} />
+            <div>
+              <h2>{flower.id}</h2>
+              <span>
+                {flower.species} · {albumSet.has(flower.id) ? '已收集' : '未收集'}
+              </span>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="pf-cocoa-close"
+            aria-label="关闭"
+            onClick={onClose}
+          >
+            <X size={18} strokeWidth={2.6} />
+          </button>
+        </header>
+
+        <div className="pflb-modal-body">
+          <h3>杂交配方</h3>
+          {selectedRecipes.length > 0 ? (
+            <ul className="pflb-modal-recipes">
+              {selectedRecipes.map((r) => {
+                const qtyA = parentTotal(g, r.a);
+                const qtyB = parentTotal(g, r.b);
+                const ready = r.a === r.b ? qtyA >= 2 : qtyA >= 1 && qtyB >= 1;
+                return (
+                  <li key={recipeKey(r.a, r.b, r.child)}>
+                    <div className="pflb-mr-line">
+                      <span>{r.a}（{qtyA}）</span>
+                      <em>×</em>
+                      <span>{r.b}（{qtyB}）</span>
+                    </div>
+                    <span className={`pflb-mr-state${ready ? ' is-ready' : ''}`}>
+                      {ready ? '亲本齐全' : '缺亲本'}
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <p className="pflb-muted">基础花卉，可通过商店种子获得。</p>
+          )}
+
+          <div className="pflb-modal-stock">
+            {(['plant', 'bud', 'seedling', 'seed'] as const).map((st) => (
+              <div key={st}>
+                <span>{stages[st]}</span>
+                <b>{g.stock[flower.id]?.[st] ?? 0}</b>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <footer className="pflb-modal-foot">
+          <button type="button" className="primary" onClick={setPriorityTarget}>
+            <Target size={15} />
+            设为优先目标
+          </button>
+        </footer>
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/*                       【万象收藏】：花谱图鉴 + 杂交配方表                   */
+/* -------------------------------------------------------------------------- */
+
+export type AlbumProps = Props & {
+  defaultTab?: 'album' | 'recipes';
+};
+
+export function Album({ s, update, notify, defaultTab = 'album' }: AlbumProps) {
+  const g = s.garden;
+  const [tab, setTab] = useState<'album' | 'recipes'>(defaultTab);
+  const [filter, setFilter] = useState<'all' | 'unlocked' | 'locked' | 'gold' | 'purple'>('all');
+  const [species, setSpecies] = useState('全部');
+  const [query, setQuery] = useState('');
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  const albumSet = useMemo(() => new Set(g.album), [g.album]);
+  const unlockedCount = useMemo(
+    () => flowers.filter((f) => albumSet.has(f.id)).length,
+    [albumSet],
+  );
+
+  const recipesByChild = useMemo(() => {
+    const map = new Map<string, Recipe[]>();
+    for (const r of g.recipes) {
+      if (!isRecipeActive(r, g)) continue;
+      const list = map.get(r.child) ?? [];
+      list.push(r);
+      map.set(r.child, list);
+    }
+    return map;
+  }, [g]);
+
+  const filteredFlowers = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return flowers.filter((f) => {
+      if (species !== '全部' && f.species !== species) return false;
+      if (q && !f.id.toLowerCase().includes(q) && !f.species.toLowerCase().includes(q)) return false;
+      const on = albumSet.has(f.id);
+      const qv = quality(f.id);
+      if (filter === 'unlocked' && !on) return false;
+      if (filter === 'locked' && on) return false;
+      if (filter === 'gold' && qv !== 'gold') return false;
+      if (filter === 'purple' && qv !== 'purple') return false;
+      return true;
+    });
+  }, [species, query, filter, albumSet]);
 
   return (
     <div className="pflb">
@@ -304,168 +482,21 @@ export function Album({ s, update, notify, defaultTab = 'album' }: AlbumProps) {
               );
             })}
           </div>
+          <AttributionFooter />
         </>
       ) : (
-        <section className="pflb-recipe-box">
-          <div className="pflb-recipe-head">
-            <span>共 {filteredRecipes.length} 条配方</span>
-            <button
-              type="button"
-              className="primary"
-              onClick={() => setAddingRecipe((v) => !v)}
-            >
-              <Plus size={14} />
-              新增自定义配方
-            </button>
-          </div>
-
-          {addingRecipe && (
-            <div className="pflb-add-recipe">
-              <select value={rA} onChange={(e) => setRA(e.target.value)}>
-                {flowers.map((f) => (
-                  <option key={f.id} value={f.id}>{f.id}</option>
-                ))}
-              </select>
-              <span>×</span>
-              <select value={rB} onChange={(e) => setRB(e.target.value)}>
-                {flowers.map((f) => (
-                  <option key={f.id} value={f.id}>{f.id}</option>
-                ))}
-              </select>
-              <span>→</span>
-              <select value={rChild} onChange={(e) => setRChild(e.target.value)}>
-                {flowers.map((f) => (
-                  <option key={f.id} value={f.id}>{f.id}</option>
-                ))}
-              </select>
-              <button type="button" className="primary" onClick={handleAddRecipe}>
-                添加
-              </button>
-            </div>
-          )}
-
-          <div className="pflb-recipe-list">
-            {filteredRecipes.map((r) => {
-              const rKey = recipeKey(r.a, r.b, r.child);
-              const sp = speciesOf(r.child) || speciesOf(r.a);
-              return (
-                <div key={`${rKey}-${r.status}`} className={`pflb-recipe-row${r.enabled ? '' : ' is-off'}`}>
-                  <span className="pflb-r-species">{sp}</span>
-                  <div className="pflb-r-formula">
-                    <Bloom id={r.a} size={22} />
-                    <span>{r.a}</span>
-                    <em>×</em>
-                    <Bloom id={r.b} size={22} />
-                    <span>{r.b}</span>
-                    <em>→</em>
-                    <Bloom id={r.child} size={22} />
-                    <strong>{r.child}</strong>
-                  </div>
-                  <div className="pflb-r-actions">
-                    {r.status === 'custom' && (
-                      <button
-                        type="button"
-                        className="pflb-del-btn"
-                        aria-label="删除自定义配方"
-                        onClick={() => deleteCustomRecipe(rKey)}
-                      >
-                        <Trash2 size={14} />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className={`pflb-toggle-pill${r.enabled ? ' is-on' : ''}`}
-                      onClick={() => toggleRecipe(rKey)}
-                    >
-                      {r.enabled ? '已启用' : '已停用'}
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </section>
+        <RecipeCatalog s={s} update={update} notify={notify} species={species} query={query} />
       )}
 
-      {selectedFlower && (
-        <div className="pflb-modal-bg" onClick={() => setSelectedId(null)}>
-          <div
-            className="pflb-modal"
-            role="dialog"
-            aria-modal="true"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <header className="pflb-modal-head">
-              <div className="pflb-modal-title">
-                <Bloom id={selectedFlower.id} size={46} />
-                <div>
-                  <h2>{selectedFlower.id}</h2>
-                  <span>
-                    {selectedFlower.species} · {albumSet.has(selectedFlower.id) ? '已收集' : '未收集'}
-                  </span>
-                </div>
-              </div>
-              <button
-                type="button"
-                className="pf-cocoa-close"
-                aria-label="关闭"
-                onClick={() => setSelectedId(null)}
-              >
-                <X size={18} strokeWidth={2.6} />
-              </button>
-            </header>
-
-            <div className="pflb-modal-body">
-              <h3>杂交配方</h3>
-              {selectedRecipes.length > 0 ? (
-                <ul className="pflb-modal-recipes">
-                  {selectedRecipes.map((r) => {
-                    const qtyA = parentTotal(g, r.a);
-                    const qtyB = parentTotal(g, r.b);
-                    const ready = r.a === r.b ? qtyA >= 2 : qtyA >= 1 && qtyB >= 1;
-                    return (
-                      <li key={recipeKey(r.a, r.b, r.child)}>
-                        <div className="pflb-mr-line">
-                          <span>{r.a}（{qtyA}）</span>
-                          <em>×</em>
-                          <span>{r.b}（{qtyB}）</span>
-                        </div>
-                        <span className={`pflb-mr-state${ready ? ' is-ready' : ''}`}>
-                          {ready ? '亲本齐全' : '缺亲本'}
-                        </span>
-                      </li>
-                    );
-                  })}
-                </ul>
-              ) : (
-                <p className="pflb-muted">基础花卉，可通过商店种子获得。</p>
-              )}
-
-              <div className="pflb-modal-stock">
-                {(['plant', 'bud', 'seedling', 'seed'] as const).map((st) => (
-                  <div key={st}>
-                    <span>{stages[st]}</span>
-                    <b>{g.stock[selectedFlower.id]?.[st] ?? 0}</b>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <footer className="pflb-modal-foot">
-              <button
-                type="button"
-                className="primary"
-                onClick={() => setPriorityTarget(selectedFlower.id)}
-              >
-                <Target size={15} />
-                设为优先目标
-              </button>
-            </footer>
-          </div>
-        </div>
+      {selectedId && (
+        <FlowerDetailModal
+          s={s}
+          update={update}
+          notify={notify}
+          flowerId={selectedId}
+          onClose={() => setSelectedId(null)}
+        />
       )}
-
-      <AttributionFooter />
     </div>
   );
 }
@@ -486,6 +517,9 @@ export type SettingsProps = Props & {
 export function Settings({
   s,
   update,
+  commit,
+  busy,
+  go,
   notify,
   onOpenWizard,
   defaultExpandHistory = false,
@@ -494,6 +528,7 @@ export function Settings({
   const [historyOpen, setHistoryOpen] = useState(defaultExpandHistory);
   const [pendingImport, setPendingImport] = useState<Save | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const readImport = useRef(createImportReader());
 
   const goalGroups = Math.max(1, Math.min(30, Math.round(g.goalGroups ?? 5)));
   const budEligible = Boolean(g.rules.budEligible);
@@ -514,18 +549,11 @@ export function Settings({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    try {
-      const text = await file.text();
-      const parsed = parseSave(text);
-      setPendingImport(parsed);
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '存档解析失败');
-    }
+    await readImport.current(file, setPendingImport, notify);
   };
 
-  const confirmImport = () => {
-    if (!pendingImport) return;
-    update(pendingImport);
+  const confirmImport = async () => {
+    if (!pendingImport || !(await commit(pendingImport))) return;
     setPendingImport(null);
     notify('已恢复 JSON 存档');
   };
@@ -576,6 +604,26 @@ export function Settings({
             打开向导
           </button>
         </div>
+        <div className="pfst-row">
+          <div className="pfst-row-label">
+            <strong>新手操作引导</strong>
+            <span>重看单田热力、右键拖动、出苗位与确认流程</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              try {
+                resetTour(typeof window !== 'undefined' ? window.localStorage : null);
+              } catch {
+                // 忽略不可用存储
+              }
+              go('home');
+            }}
+          >
+            <RotateCcw size={14} />
+            重看引导
+          </button>
+        </div>
       </section>
 
       <section className="pfst-group">
@@ -591,10 +639,13 @@ export function Settings({
           </button>
         </div>
         <details>
-          <summary>重新开园备份</summary>
+          <summary>重排与重新开园备份</summary>
           <button type="button" onClick={() => void load('before-wizard').then(handleExport).catch(
             (error: unknown) => notify(error instanceof Error ? error.message : '读取备份失败'),
           )}>导出上次开园前的完整存档</button>
+          <button type="button" onClick={() => void load('before-reorder').then(handleExport).catch(
+            (error: unknown) => notify(error instanceof Error ? error.message : '读取备份失败'),
+          )}>导出上次全园重排前的完整存档</button>
         </details>
         <div className="pfst-row">
           <div className="pfst-row-label">
@@ -608,7 +659,7 @@ export function Settings({
             hidden
             onChange={(e) => void handleImportFile(e)}
           />
-          <button type="button" onClick={() => fileRef.current?.click()}>
+          <button type="button" disabled={busy} onClick={() => fileRef.current?.click()}>
             <Upload size={14} />
             选择文件
           </button>
@@ -621,7 +672,7 @@ export function Settings({
             </span>
             <div>
               <button type="button" onClick={() => setPendingImport(null)}>取消</button>
-              <button type="button" className="primary" onClick={confirmImport}>确认覆盖恢复</button>
+              <button type="button" className="primary" disabled={busy} onClick={confirmImport}>确认覆盖恢复</button>
             </div>
           </div>
         )}
@@ -703,24 +754,6 @@ export function Settings({
               <option key={m} value={m}>{modes[m]}</option>
             ))}
           </select>
-        </div>
-
-        <div className="pfst-row">
-          <div className="pfst-row-label">
-            <strong>每日微调步数上限</strong>
-            <span>留空表示不限步数</span>
-          </div>
-          <input
-            type="number"
-            min={0}
-            placeholder="不限"
-            className="pfst-num"
-            value={g.budget === null ? '' : g.budget}
-            onChange={(e) => {
-              const v = e.target.value.trim();
-              update(changed(s, { ...g, budget: v === '' ? null : Math.max(0, Math.floor(Number(v) || 0)) }));
-            }}
-          />
         </div>
 
         <div className="pfst-row">

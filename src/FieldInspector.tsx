@@ -1,9 +1,14 @@
-import { useMemo, useState } from 'react';
-import { ArrowLeft, Ban } from 'lucide-react';
-import { flowers, stages } from './data';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { PointerEvent as ReactPointerEvent } from 'react';
+import { ArrowLeft, ArrowRight, Ban, Check, Maximize2, Minus, Plus, ZoomIn, ZoomOut } from 'lucide-react';
+import { flowers, quality, stages } from './data';
 import type { Field, Garden, Layout, Plant, Recipe } from './model';
+import { predictSpawnSlots } from './spawnPredict';
+import { speciesOf } from './tasks';
 import { Bloom } from './ui';
 import './field-inspector.css';
+
+export type CellRole = 'breed' | 'dye' | 'nursery' | 'blocked' | 'idle';
 
 export type FieldCellInfo = {
   x: number;
@@ -17,6 +22,7 @@ export type FieldCellInfo = {
   spawnSlot: boolean;
   outOfFieldSpawns: number;
   children: string[];
+  cellRole: CellRole;
 };
 
 export type FieldRecipeSummary = {
@@ -32,6 +38,9 @@ export type FieldHeatmapReport = {
   cells: FieldCellInfo[];
   maxChecks: number;
   recipes: FieldRecipeSummary[];
+  dyeSummary: Array<{ id: string; count: number }>;
+  nurseryCount: number;
+  isolationCols: number;
   histogram: Array<{ checks: number; count: number }>;
   openGrass: boolean;
 };
@@ -123,6 +132,7 @@ export function analyzeFieldHeatmap(
           spawnSlot: false,
           outOfFieldSpawns: 0,
           children: [],
+          cellRole: 'idle',
         });
         continue;
       }
@@ -196,12 +206,23 @@ export function analyzeFieldHeatmap(
         spawnSlot: false,
         outOfFieldSpawns,
         children: [...childSet],
+        cellRole: anyMatch && !hasEmpty
+          ? 'blocked'
+          : (matureChecks > 0 || pendingChecks > 0)
+            ? 'breed'
+            : plant.stage === 'plant' && quality(plant.id) === 'base'
+              ? 'dye'
+              : plant.stage === 'bud'
+                ? 'nursery'
+                : 'idle',
       });
     }
   }
 
   let maxChecks = 0;
+  let nurseryCount = 0;
   const dist = new Map<number, number>();
+  const dyeMap = new Map<string, number>();
   for (const cell of cells) {
     if (!cell.plant && !cell.obstacle && spawnKeys.has(cell.key)) {
       cell.spawnSlot = true;
@@ -210,8 +231,46 @@ export function analyzeFieldHeatmap(
       const total = cell.matureChecks + cell.pendingChecks;
       if (total > maxChecks) maxChecks = total;
       if (total > 0) dist.set(total, (dist.get(total) ?? 0) + 1);
+      if (cell.cellRole === 'dye') {
+        dyeMap.set(cell.plant.id, (dyeMap.get(cell.plant.id) ?? 0) + 1);
+      } else if (cell.cellRole === 'nursery') {
+        nurseryCount += 1;
+      }
     }
   }
+
+  // 统计不同花系分区之间的贯穿整田高度的全空隔离列数
+  const colSpecies: Array<Set<string>> = [];
+  for (let c = 0; c < w; c += 1) {
+    const set = new Set<string>();
+    for (let r = 0; r < h; r += 1) {
+      const p = layout[`${fx + c},${fy + r}`];
+      if (!p) continue;
+      const sp = speciesOf(p.id);
+      if (sp) set.add(sp);
+    }
+    colSpecies.push(set);
+  }
+  let isolationCols = 0;
+  let cIdx = 0;
+  while (cIdx < w) {
+    if (colSpecies[cIdx]!.size > 0) {
+      cIdx += 1;
+      continue;
+    }
+    const start = cIdx;
+    while (cIdx < w && colSpecies[cIdx]!.size === 0) cIdx += 1;
+    const leftSet = start > 0 ? colSpecies[start - 1]! : null;
+    const rightSet = cIdx < w ? colSpecies[cIdx]! : null;
+    if (leftSet && rightSet && leftSet.size > 0 && rightSet.size > 0) {
+      const diff = [...leftSet].some((sp) => !rightSet.has(sp)) || [...rightSet].some((sp) => !leftSet.has(sp));
+      if (diff) isolationCols += cIdx - start;
+    }
+  }
+
+  const dyeSummary = [...dyeMap.entries()]
+    .map(([id, count]) => ({ id, count }))
+    .sort((a, b) => b.count - a.count || a.id.localeCompare(b.id, 'zh-Hans-CN'));
 
   const histogram = [...dist.entries()]
     .sort((a, b) => a[0] - b[0])
@@ -226,7 +285,7 @@ export function analyzeFieldHeatmap(
     }))
     .sort((a, b) => (b.maturePairs + b.pendingPairs) - (a.maturePairs + a.pendingPairs));
 
-  return { cells, maxChecks, recipes, histogram, openGrass };
+  return { cells, maxChecks, recipes, dyeSummary, nurseryCount, isolationCols, histogram, openGrass };
 }
 
 function heatStyle(checks: number, maxChecks: number): { background: string; color: string } {
@@ -242,32 +301,178 @@ function heatStyle(checks: number, maxChecks: number): { background: string; col
   return { background: '#78214B', color: '#FFFFFF' };
 }
 
+export type InspectorViewMode = 'flowers' | 'text' | 'heat';
+
 export type FieldInspectorProps = {
   garden: Garden;
   field: Field;
   layout: Layout;
+  view?: 'actual' | 'plan' | 'diff';
+  actualLayout?: Layout;
+  mode?: InspectorViewMode;
+  onModeChange?: (mode: InspectorViewMode) => void;
   showBack?: boolean;
   onBack?: () => void;
   onSelectCell?: (key: string) => void;
   selectedPos?: string;
+  done?: boolean;
+  onToggleDone?: () => void;
+  onPrevField?: () => void;
+  onNextField?: () => void;
+  fieldPositionLabel?: string;
 };
 
-type ViewMode = 'flowers' | 'text' | 'heat';
+type ViewMode = InspectorViewMode;
 
 export function FieldInspector({
   garden,
   field,
   layout,
+  view = 'plan',
+  actualLayout,
+  mode: controlledMode,
+  onModeChange,
   showBack = false,
   onBack,
   onSelectCell,
   selectedPos,
+  done,
+  onToggleDone,
+  onPrevField,
+  onNextField,
+  fieldPositionLabel,
 }: FieldInspectorProps) {
-  const [mode, setMode] = useState<ViewMode>('flowers');
+  const [innerMode, setInnerMode] = useState<ViewMode>('flowers');
+  const mode = controlledMode ?? innerMode;
+  const setMode = (next: ViewMode) => {
+    if (onModeChange) onModeChange(next);
+    else setInnerMode(next);
+  };
+  const [hoveredSpawnKey, setHoveredSpawnKey] = useState('');
+  const [cam, setCam] = useState({ tx: 16, ty: 16, scale: 1 });
+  const [panning, setPanning] = useState(false);
+  const vpRef = useRef<HTMLDivElement>(null);
+  const bedRef = useRef<HTMLDivElement>(null);
+  const camRef = useRef(cam);
+  const panRef = useRef<{ pointerId: number; startX: number; startY: number; startTx: number; startTy: number } | null>(null);
+  const autoFitRef = useRef(true);
+
+  const commitCam = useCallback((next: { tx: number; ty: number; scale: number }) => {
+    camRef.current = next;
+    setCam(next);
+  }, []);
+
+  const fitBed = useCallback(() => {
+    const vp = vpRef.current;
+    const bed = bedRef.current;
+    if (!vp || !bed) return;
+    const vw = vp.clientWidth;
+    const vh = vp.clientHeight;
+    const bw = bed.offsetWidth;
+    const bh = bed.offsetHeight;
+    if (vw <= 0 || vh <= 0 || bw <= 0 || bh <= 0) return;
+    const padX = 24;
+    const padTop = 18;
+    const padBottom = 50;
+    const availW = Math.max(80, vw - padX * 2);
+    const availH = Math.max(80, vh - padTop - padBottom);
+    const scale = Math.max(0.45, Math.min(1, Math.min(availW / bw, availH / bh)));
+    const tx = (vw - bw * scale) / 2;
+    const ty = padTop + Math.max(0, (availH - bh * scale) / 2);
+    commitCam({ tx, ty, scale });
+  }, [commitCam]);
+
+  const zoomAt = useCallback((factor: number, cx?: number, cy?: number) => {
+    const vp = vpRef.current;
+    const cur = camRef.current;
+    const nextScale = Math.max(0.45, Math.min(2.2, cur.scale * factor));
+    if (Math.abs(nextScale - cur.scale) < 0.0001) return;
+    const ax = cx ?? (vp ? vp.clientWidth / 2 : 0);
+    const ay = cy ?? (vp ? vp.clientHeight / 2 : 0);
+    const wx = (ax - cur.tx) / cur.scale;
+    const wy = (ay - cur.ty) / cur.scale;
+    autoFitRef.current = false;
+    commitCam({ tx: ax - wx * nextScale, ty: ay - wy * nextScale, scale: nextScale });
+  }, [commitCam]);
+
+  useEffect(() => {
+    autoFitRef.current = true;
+    const raf = requestAnimationFrame(() => fitBed());
+    return () => cancelAnimationFrame(raf);
+  }, [field.id, field.w, field.h, field.boundary, fitBed]);
+
+  useEffect(() => {
+    const vp = vpRef.current;
+    if (!vp || typeof ResizeObserver === 'undefined') return undefined;
+    let raf = 0;
+    const ro = new ResizeObserver(() => {
+      if (!autoFitRef.current) return;
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => fitBed());
+    });
+    ro.observe(vp);
+    return () => {
+      cancelAnimationFrame(raf);
+      ro.disconnect();
+    };
+  }, [fitBed]);
+
+  useEffect(() => {
+    const vp = vpRef.current;
+    if (!vp) return undefined;
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const rect = vp.getBoundingClientRect();
+      zoomAt(event.deltaY < 0 ? 1.14 : 1 / 1.14, event.clientX - rect.left, event.clientY - rect.top);
+    };
+    vp.addEventListener('wheel', onWheel, { passive: false });
+    return () => vp.removeEventListener('wheel', onWheel);
+  }, [zoomAt]);
+
+  const startPan = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'touch' || (e.button !== 2 && e.button !== 1)) return;
+    e.preventDefault();
+    try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* 忽略 */ }
+    autoFitRef.current = false;
+    setPanning(true);
+    panRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      startTx: camRef.current.tx,
+      startTy: camRef.current.ty,
+    };
+  };
+
+  const movePan = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const p = panRef.current;
+    if (!p || p.pointerId !== e.pointerId) return;
+    commitCam({
+      tx: p.startTx + (e.clientX - p.startX),
+      ty: p.startTy + (e.clientY - p.startY),
+      scale: camRef.current.scale,
+    });
+  };
+
+  const endPan = () => {
+    panRef.current = null;
+    setPanning(false);
+  };
+
   const report = useMemo(
     () => analyzeFieldHeatmap(garden, field, layout),
     [garden, field, layout],
   );
+  const albumSet = useMemo(() => new Set(garden.album), [garden.album]);
+  const spawnMap = useMemo(
+    () => predictSpawnSlots(garden, layout, albumSet),
+    [garden, layout, albumSet],
+  );
+  const selectedSpawnParents = useMemo(() => {
+    const info = selectedPos ? spawnMap.get(selectedPos) : undefined;
+    return info ? new Set(info.parentKeys) : null;
+  }, [selectedPos, spawnMap]);
+  const hoveredSpawnInfo = hoveredSpawnKey ? spawnMap.get(hoveredSpawnKey) : undefined;
   const { w, h } = field;
   const compact = w >= 14;
   const cellMin = compact ? 38 : 54;
@@ -282,12 +487,23 @@ export function FieldInspector({
   const gridCols = showHalo ? w + 2 : w;
   const gridRows = showHalo ? h + 2 : h;
 
+  const diffKindOf = (key: string): 'add' | 'remove' | 'replace' | null => {
+    if (view !== 'diff' || !actualLayout) return null;
+    const before = actualLayout[key];
+    const after = layout[key];
+    if (!before && !after) return null;
+    if (before && after && before.id === after.id && before.stage === after.stage) return null;
+    if (!before && after) return 'add';
+    if (before && !after) return 'remove';
+    return 'replace';
+  };
+
   return (
     <section className="pffi" aria-label={`${field.name} 详解`}>
       <header className="pffi-head">
         <div className="pffi-head-left">
           {showBack && onBack && (
-            <button type="button" className="pffi-back" onClick={onBack}>
+            <button type="button" className="pffi-back" data-tour="back-to-overview" onClick={onBack}>
               <ArrowLeft size={14} />
               返回全园
             </button>
@@ -297,9 +513,31 @@ export function FieldInspector({
               {field.name}（{w}×{h}）
             </strong>
             <span>
-              {report.openGrass ? '外围开放草地，边缘可出苗' : '外围封闭，不可向田外出苗'}
+              {fieldPositionLabel ? `${fieldPositionLabel} · ` : ''}
+              {report.openGrass ? '开放草地' : '封闭边界'}
             </span>
           </div>
+          {(onPrevField || onNextField) && (
+            <div className="pffi-step-nav">
+              <button type="button" onClick={onPrevField} disabled={!onPrevField} aria-label="上一块农田" title="上一块">
+                <ArrowLeft size={13} />
+              </button>
+              <button type="button" onClick={onNextField} disabled={!onNextField} aria-label="下一块农田" title="下一块">
+                <ArrowRight size={13} />
+              </button>
+            </div>
+          )}
+          {onToggleDone && (
+            <button
+              type="button"
+              className={`pffi-done-btn${done ? ' is-done' : ''}`}
+              aria-pressed={Boolean(done)}
+              onClick={onToggleDone}
+            >
+              {done && <Check size={13} />}
+              {done ? '已摆好' : '标为已摆'}
+            </button>
+          )}
         </div>
 
         <div className="pffi-head-right">
@@ -331,30 +569,63 @@ export function FieldInspector({
         </div>
       </header>
 
-      {report.recipes.length > 0 && (
+      {(report.recipes.length > 0 || report.dyeSummary.length > 0 || report.isolationCols > 0 || report.nurseryCount > 0) && (
         <div className="pffi-goals">
-          <span className="pffi-goals-label">本块培育</span>
-          <div className="pffi-goals-list">
-            {report.recipes.map((r) => (
-              <span key={`${r.a}-${r.b}-${r.child}`} className="pffi-goal-chip">
-                <Bloom id={r.child} size={18} />
-                <b>{r.child}</b>
-                <small>
-                  {r.self ? `${shortFlowerName(r.a)}×2` : `${shortFlowerName(r.a)}×${shortFlowerName(r.b)}`}
-                  {r.maturePairs === 0 && r.pendingPairs > 0 ? ' · 待开' : ''}
-                </small>
-              </span>
-            ))}
-          </div>
+          {report.recipes.length > 0 && (
+            <div className="pffi-goal-group">
+              <span className="pffi-goals-label">杂交</span>
+              <div className="pffi-goals-list">
+                {report.recipes.map((r) => (
+                  <span key={`${r.a}-${r.b}-${r.child}`} className="pffi-goal-chip">
+                    <Bloom id={r.child} size={17} />
+                    <b>{r.child}</b>
+                    <small>
+                      {r.self ? `${shortFlowerName(r.a)}×2` : `${shortFlowerName(r.a)}×${shortFlowerName(r.b)}`}
+                      {r.maturePairs === 0 && r.pendingPairs > 0 ? ' · 待开' : ''}
+                    </small>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+          {report.dyeSummary.length > 0 && (
+            <div className="pffi-goal-group">
+              <span className="pffi-goals-label is-dye">染色采集</span>
+              <div className="pffi-goals-list">
+                {report.dyeSummary.map((d) => (
+                  <span key={d.id} className="pffi-goal-chip is-dye">
+                    <Bloom id={d.id} size={16} />
+                    <b>{d.id}</b>
+                    <small>×{d.count}（日收）</small>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+          {report.nurseryCount > 0 && (
+            <span className="pffi-zone-pill is-nursery">育苗花苞 {report.nurseryCount}</span>
+          )}
+          {report.isolationCols > 0 && (
+            <span className="pffi-zone-pill is-iso">隔离带 {report.isolationCols} 列</span>
+          )}
         </div>
       )}
 
-      <div className="pffi-scroll">
+      <div
+        ref={vpRef}
+        className={`pffi-scroll${panning ? ' is-panning' : ''}`}
+        onContextMenu={(e) => e.preventDefault()}
+        onPointerDown={startPan}
+        onPointerMove={movePan}
+        onPointerUp={endPan}
+        onPointerCancel={endPan}
+      >
         <div
+          ref={bedRef}
           className={`pffi-bed${report.openGrass ? ' is-open' : ' is-closed'}`}
           style={{
-            minWidth: Math.max(320, gridCols * cellMin + 34),
-            maxWidth: Math.max(420, gridCols * 68 + 44),
+            width: Math.max(320, gridCols * cellMin + 34),
+            transform: `translate3d(${cam.tx}px, ${cam.ty}px, 0) scale(${cam.scale})`,
           }}
         >
           <div
@@ -400,47 +671,104 @@ export function FieldInspector({
                     }
 
                     if (!info.plant) {
+                      const spawnInfo = spawnMap.get(info.key);
+                      const isSpawn = Boolean(spawnInfo) || info.spawnSlot;
+                      const diffKind = diffKindOf(info.key);
+                      const removedPlant = diffKind === 'remove' && actualLayout ? actualLayout[info.key] : undefined;
                       return (
                         <button
                           key={info.key}
                           type="button"
-                          className={`pffi-tile is-empty${info.spawnSlot ? ' is-spawn' : ''}${selected ? ' is-selected' : ''}`}
-                          title={`第${c + 1}列第${r + 1}行 · ${info.spawnSlot ? '可出苗空位' : '普通空位'}`}
+                          className={`pffi-tile is-empty${isSpawn ? ' is-spawn' : ''}${spawnInfo?.hasRareOrNew ? ' is-hot' : ''}${diffKind ? ` is-diff-${diffKind}` : ''}${selected ? ' is-selected' : ''}`}
+                          title={
+                            removedPlant
+                              ? `第${c + 1}列第${r + 1}行 · 移除 ${removedPlant.id}`
+                              : spawnInfo && spawnInfo.predictions.length > 0
+                                ? `第${c + 1}列第${r + 1}行 · 可出苗：${spawnInfo.predictions.map((p) => p.child).join('、')}`
+                                : `第${c + 1}列第${r + 1}行 · ${isSpawn ? '可出苗空位' : '普通空位'}`
+                          }
+                          onPointerEnter={spawnInfo ? () => setHoveredSpawnKey(info.key) : undefined}
+                          onPointerLeave={spawnInfo ? () => setHoveredSpawnKey((cur) => (cur === info.key ? '' : cur)) : undefined}
                           onClick={() => onSelectCell?.(info.key)}
                         >
-                          {!compact && <span>{info.spawnSlot ? '出苗位' : '空位'}</span>}
+                          {diffKind === 'remove' && (
+                            <span className="pffi-diff-badge is-remove"><Minus size={9} strokeWidth={3} /></span>
+                          )}
+                          {removedPlant ? (
+                            <span className="pffi-ghost-bloom">
+                              <Bloom id={removedPlant.id} size={compact ? 16 : 22} />
+                            </span>
+                          ) : (
+                            <>
+                              {spawnInfo?.hasRareOrNew && <i className="pffi-hot-dot" aria-hidden="true" />}
+                              {!compact && <span>{isSpawn ? '出苗位' : '空位'}</span>}
+                            </>
+                          )}
                         </button>
                       );
                     }
 
+                    const diffKind = diffKindOf(info.key);
+                    const isSpawnParent = Boolean(selectedSpawnParents?.has(info.key));
                     const heat = heatStyle(info.matureChecks > 0 ? info.matureChecks : checks, report.maxChecks);
                     const bgStyle =
                       mode === 'heat' && !info.blocked
-                        ? { background: heat.background, color: heat.color }
+                        ? info.cellRole === 'dye'
+                          ? { background: '#E3F1D1', color: '#3A5E1E' }
+                          : info.cellRole === 'nursery'
+                            ? { background: '#FBF4D8', color: '#8A5D12' }
+                            : { background: heat.background, color: heat.color }
                         : { background: fl?.hex ? `${fl.hex}2A` : '#FBF8EE', color: '#38352F' };
+
+                    const roleTip =
+                      info.cellRole === 'dye'
+                        ? '染色采集（每日可摘1朵，不参与杂交）'
+                        : info.cellRole === 'nursery'
+                          ? '育苗花苞（等待开花）'
+                          : info.blocked
+                            ? '受阻（缺出苗空位）'
+                            : `杂交判定 ×${checks}`;
 
                     return (
                       <button
                         key={info.key}
                         type="button"
-                        className={`pffi-tile is-plant${info.blocked ? ' is-blocked' : ''}${selected ? ' is-selected' : ''}`}
+                        className={`pffi-tile is-plant${info.blocked ? ' is-blocked' : ''}${isSpawnParent ? ' is-spawn-parent' : ''}${diffKind ? ` is-diff-${diffKind}` : ''}${selected ? ' is-selected' : ''}`}
                         style={bgStyle}
-                        title={`第${c + 1}列第${r + 1}行 · ${info.plant.id}（${stages[info.plant.stage]}） · 判定 ×${checks}`}
+                        title={`第${c + 1}列第${r + 1}行 · ${info.plant.id}（${stages[info.plant.stage]}） · ${roleTip}`}
                         onClick={() => onSelectCell?.(info.key)}
                       >
+                        {diffKind === 'add' && (
+                          <span className="pffi-diff-badge is-add"><Plus size={9} strokeWidth={3} /></span>
+                        )}
+                        {diffKind === 'replace' && (
+                          <span className="pffi-diff-badge is-replace"><ArrowRight size={9} strokeWidth={3} /></span>
+                        )}
                         {isBud && <em className="pffi-bud-badge">苞</em>}
+                        {mode === 'flowers' && info.cellRole === 'dye' && !isBud && (
+                          <em className="pffi-role-badge is-dye">采</em>
+                        )}
+                        {mode === 'flowers' && info.blocked && (
+                          <em className="pffi-role-badge is-blocked">阻</em>
+                        )}
                         {mode === 'flowers' ? (
-                          <Bloom id={info.plant.id} size={compact ? 18 : 26} />
+                          <Bloom id={info.plant.id} size={compact ? 22 : 30} />
                         ) : (
                           <span className="pffi-name-pill">{shortFlowerName(info.plant.id)}</span>
                         )}
-                        <span className="pffi-count-pill">
-                          {info.blocked
-                            ? '受阻'
-                            : info.matureChecks === 0 && info.pendingChecks > 0
-                              ? `待×${info.pendingChecks}`
-                              : `×${info.matureChecks}`}
-                        </span>
+                        {mode !== 'flowers' && (
+                          <span className="pffi-count-pill">
+                            {info.blocked
+                              ? '受阻'
+                              : info.cellRole === 'dye'
+                                ? '采'
+                                : info.cellRole === 'nursery'
+                                  ? '育'
+                                  : info.matureChecks === 0 && info.pendingChecks > 0
+                                    ? `待×${info.pendingChecks}`
+                                    : `×${info.matureChecks}`}
+                          </span>
+                        )}
                       </button>
                     );
                   })}
@@ -449,11 +777,47 @@ export function FieldInspector({
             })}
           </div>
         </div>
+        <div className="pffi-cam-bar" role="toolbar" aria-label="单田缩放与平移">
+          <span className="pffi-cam-hint">右键拖动 · 滚轮缩放</span>
+          <button type="button" aria-label="缩小" onClick={() => zoomAt(1 / 1.2)}>
+            <ZoomOut size={14} />
+          </button>
+          <button type="button" aria-label="放大" onClick={() => zoomAt(1.2)}>
+            <ZoomIn size={14} />
+          </button>
+          <button
+            type="button"
+            className="pffi-cam-fit"
+            aria-label="适应视图"
+            onClick={() => {
+              autoFitRef.current = true;
+              fitBed();
+            }}
+          >
+            <Maximize2 size={13} />
+            <span>适应</span>
+          </button>
+        </div>
       </div>
 
-      {report.histogram.length > 0 && (
+      {hoveredSpawnInfo && hoveredSpawnInfo.predictions.length > 0 && (
+        <div className="pffi-spawn-tip" role="status" aria-live="polite">
+          <span className="pffi-spawn-tip-head">可能出苗</span>
+          <div className="pffi-spawn-tip-list">
+            {hoveredSpawnInfo.predictions.slice(0, 4).map((pr, idx) => (
+              <span key={`${pr.child}-${idx}`} className="pffi-spawn-tip-item">
+                <Bloom id={pr.child} size={15} />
+                <b>{pr.child}</b>
+                <small>{shortFlowerName(pr.a)}×{shortFlowerName(pr.b)}{pr.pending ? ' · 待开' : ''}</small>
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {mode === 'heat' && (report.histogram.length > 0 || report.dyeSummary.length > 0 || report.nurseryCount > 0) && (
         <footer className="pffi-foot">
-          <span className="pffi-foot-label">判定次数分布 · 株数</span>
+          <span className="pffi-foot-label">热力分布 · 株数</span>
           <div className="pffi-hist">
             {report.histogram.map((bin) => {
               const hs = heatStyle(bin.checks, report.maxChecks);
@@ -465,6 +829,20 @@ export function FieldInspector({
                 </span>
               );
             })}
+            {report.dyeSummary.length > 0 && (
+              <span className="pffi-bin">
+                <em>采（日收）</em>
+                <i style={{ background: '#E3F1D1' }} />
+                <b>{report.dyeSummary.reduce((n, d) => n + d.count, 0)}</b>
+              </span>
+            )}
+            {report.nurseryCount > 0 && (
+              <span className="pffi-bin">
+                <em>育（待开）</em>
+                <i style={{ background: '#FBF4D8' }} />
+                <b>{report.nurseryCount}</b>
+              </span>
+            )}
           </div>
         </footer>
       )}

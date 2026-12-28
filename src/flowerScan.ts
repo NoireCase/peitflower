@@ -162,7 +162,13 @@ export function parseScanPage(value: unknown): ScanPage | null {
   const left = progress.left;
   const right = progress.right;
   const singlePage = progress.singlePage === true;
-  if (!isFiniteNumber(left) || !isFiniteNumber(right) || left < 0 || right < 0 || right < left) return null;
+  if (!isFiniteNumber(left) || !isFiniteNumber(right) || !Number.isInteger(left) || !Number.isInteger(right)
+    || left < 0 || right > 1280 || right <= left || !value.cards.length) return null;
+  if (progress.width !== undefined && progress.width !== 1280) return null;
+  if (progress.singlePage !== undefined && typeof progress.singlePage !== 'boolean') return null;
+  if (singlePage && (left !== 0 || right !== 1280)) return null;
+  if (progress.atLeft !== undefined && progress.atLeft !== (left <= LEFT_END)) return null;
+  if (progress.atRight !== undefined && progress.atRight !== (right >= RIGHT_END)) return null;
   const unidentified = value.unidentified;
   if (!Number.isSafeInteger(unidentified) || (unidentified as number) < 0) return null;
   const cards: ScanCard[] = [];
@@ -178,6 +184,7 @@ export function parseScanPage(value: unknown): ScanPage | null {
     }
     cards.push({ flower, stage, count: count as number | null });
   }
+  if (singlePage && !cards.some((card) => card.count !== null)) return null;
   return {
     progress: {
       left,
@@ -216,8 +223,10 @@ export function parseWorkerEvent(value: unknown): ScanWorkerEvent | null {
       return { event: 'disarmed' };
     case 'pong':
       return { event: 'pong' };
-    case 'page':
-      return { event: 'page', page: value.page };
+    case 'page': {
+      const page = parseScanPage(value.page);
+      return page ? { event: 'page', page } : null;
+    }
     case 'error':
       if (typeof value.code !== 'string' || typeof value.message !== 'string') return null;
       return { event: 'error', code: value.code, message: value.message, fatal: value.fatal === true };
@@ -286,7 +295,7 @@ function rejected(session: ScanSession, message: string): ScanPageResult {
  * 未读清的卡不猜测，相关花色保留原库存并在预览中提示。
  */
 export function applyScanPage(session: ScanSession, page: ScanPage): ScanPageResult {
-  if (page.progress.singlePage && (session.pages > 0 || !page.cards.some((card) => card.count !== null))) {
+  if (!parseScanPage(page) || (page.progress.singlePage && session.pages > 0)) {
     return rejected(session, '无法确认单页库存，请将鼠标移出花卡，等画面稳定后重试。');
   }
   const fingerprint = pageFingerprint(page);

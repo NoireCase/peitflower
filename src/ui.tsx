@@ -15,6 +15,7 @@ export type Page =
 export type Props = {
   s: Save;
   update: (s: Save) => void;
+  commit: (next: Save, beforeReorder?: Save) => Promise<boolean>;
   go: (p: Page) => void;
   notify: (message: string) => void;
   generate: (s: Save, phase?: Phase) => void;

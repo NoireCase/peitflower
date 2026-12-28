@@ -1,7 +1,12 @@
-import { Check, Sparkles, X } from 'lucide-react';
+import { Check, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { Formation } from './model';
 import './formation-picker.css';
+
+export type FormationTag = {
+  label: string;
+  tone: 'pro' | 'con';
+};
 
 export type FormationCardMeta = {
   id: Formation;
@@ -9,10 +14,8 @@ export type FormationCardMeta = {
   shortName: string;
   recommended?: boolean;
   tagline: string;
-  pros: string;
-  cons: string;
-  bestFor: string;
-  /** 预留后续替换正式示意图的路径；为空时渲染简洁 SVG 占位图。 */
+  tags: readonly FormationTag[];
+  /** 预留后续替换正式示意图的路径；为空时渲染简洁 SVG 图示。 */
   diagramSrc?: string;
 };
 
@@ -22,46 +25,58 @@ export const FORMATION_CARDS: readonly FormationCardMeta[] = [
     name: '自动最优',
     shortName: '自动最优',
     recommended: true,
-    tagline: '系统自动帮你挑效率最高的摆法',
-    pros: '不用动脑，通常杂交机会最多、土地利用率最高',
-    cons: '不同花田可能出现不同排法，不如纯横排工整',
-    bestFor: '绝大多数玩家直接选这个',
+    tagline: '系统自动挑高产摆法',
+    tags: [
+      { label: '省心', tone: 'pro' },
+      { label: '高产', tone: 'pro' },
+      { label: '自动搭配', tone: 'pro' },
+      { label: '排法不统一', tone: 'con' },
+    ],
   },
   {
     id: 'rows',
     name: '严格隔行横排',
     shortName: '隔行横排',
-    tagline: '种一行、空一行，整整齐齐',
-    pros: '最好看、最容易照着种和每天收花，一眼核对不出错',
-    cons: '约一半格子留空，地少时装不下太多花',
-    bestFor: '喜欢整齐、地比较宽裕或想省心核对的玩家',
+    tagline: '种一行、空一行',
+    tags: [
+      { label: '整齐', tone: 'pro' },
+      { label: '好看', tone: 'pro' },
+      { label: '易核对', tone: 'pro' },
+      { label: '费格数', tone: 'con' },
+    ],
   },
   {
     id: 'channels',
-    name: '三行通道（双行夹空）',
+    name: '三行通道',
     shortName: '三行通道',
     tagline: '两行花夹一行空道',
-    pros: '比隔行横排多装约三分之一的花，同时依然横平竖直比较整齐',
-    cons: '比隔行横排稍密一点，收花时要多看半眼',
-    bestFor: '觉得隔行太占地方、又不想摆太密的玩家',
+    tags: [
+      { label: '较整齐', tone: 'pro' },
+      { label: '空间均衡', tone: 'pro' },
+      { label: '略紧凑', tone: 'con' },
+    ],
   },
   {
     id: 'checker',
     name: '棋盘格',
     shortName: '棋盘格',
-    tagline: '像国际象棋黑白格一样错开摆',
-    pros: '每株花上下左右都是空位，最不容易串色，出苗空位非常充足',
-    cons: '只能种一半格子，整体斜着看需要适应',
-    bestFor: '追求防串色、或稀有亲本怕浪费出苗位时',
+    tagline: '黑白格交错摆放',
+    tags: [
+      { label: '防串色', tone: 'pro' },
+      { label: '出苗位多', tone: 'pro' },
+      { label: '格数减半', tone: 'con' },
+    ],
   },
   {
     id: 'dense',
     name: '极限高密阵',
     shortName: '极限高密',
-    tagline: '几乎铺满整块地，只在边角和关键处留出苗位',
-    pros: '杂交触发次数最高、最省地，小花田也能挤出高产出',
-    cons: '摆法最复杂，手动照着种比较费眼神',
-    bestFor: '花田很小（如 3×3、4×4）或花多地少、追求极限效率时',
+    tagline: '只在关键处留出苗位',
+    tags: [
+      { label: '极省地', tone: 'pro' },
+      { label: '触发最高', tone: 'pro' },
+      { label: '摆着费眼', tone: 'con' },
+    ],
   },
 ];
 
@@ -69,7 +84,7 @@ export function formationCardOf(id: Formation): FormationCardMeta {
   return FORMATION_CARDS.find((card) => card.id === id) ?? FORMATION_CARDS[0]!;
 }
 
-// 0=空地，1=橙色亲本，2=黄色亲本
+// 0=空地（出苗位），1=橙色亲本，2=黄色亲本
 const DIAGRAM_GRIDS: Record<Formation, readonly (readonly (0 | 1 | 2)[])[]> = {
   optimal: [
     [0, 1, 2, 0, 0, 1, 2, 0],
@@ -127,22 +142,32 @@ export function FormationDiagram({
   return (
     <div className="pff-diagram" aria-hidden="true">
       <svg className="pff-diagram-svg" viewBox={`0 0 ${width} ${height}`} role="presentation">
-        <rect x="0" y="0" width={width} height={height} rx="8" fill="#f3f7f2" />
+        <rect x="0" y="0" width={width} height={height} rx="8" fill="#F3F7EC" />
         {rows.map((row, r) =>
           row.map((val, c) => {
             const x = pad + c * (cell + gap);
             const y = pad + r * (cell + gap);
-            const fill = val === 1 ? '#f59c42' : val === 2 ? '#f4cd4d' : '#ffffff';
-            const stroke = val === 0 ? '#d8e2d9' : val === 1 ? '#d97d22' : '#d2a929';
+            const fill = val === 1 ? '#F59C42' : val === 2 ? '#F4CD4D' : '#EBF6DE';
+            const stroke = val === 0 ? '#7DAE4D' : val === 1 ? '#D97D22' : '#D2A929';
             return (
               <g key={`${r}-${c}`}>
-                <rect x={x} y={y} width={cell} height={cell} rx="4" fill={fill} stroke={stroke} strokeWidth="1" />
+                <rect
+                  x={x}
+                  y={y}
+                  width={cell}
+                  height={cell}
+                  rx="4"
+                  fill={fill}
+                  stroke={stroke}
+                  strokeWidth="1"
+                  strokeDasharray={val === 0 ? '3 2' : undefined}
+                />
                 {val > 0 && (
                   <circle
                     cx={x + cell / 2}
                     cy={y + cell / 2}
                     r="3.2"
-                    fill={val === 1 ? '#ffe1b8' : '#fff7cf'}
+                    fill={val === 1 ? '#FFE1B8' : '#FFF7CF'}
                   />
                 )}
               </g>
@@ -150,16 +175,6 @@ export function FormationDiagram({
           }),
         )}
       </svg>
-      <span className="pff-diagram-badge">
-        {formation === 'optimal' ? (
-          <>
-            <Sparkles size={10} />
-            自动择优 · 示意占位
-          </>
-        ) : (
-          '示意占位'
-        )}
-      </span>
     </div>
   );
 }
@@ -221,20 +236,13 @@ export function FormationPicker({
 
             <p className="pff-tagline">{card.tagline}</p>
 
-            <dl className="pff-meta">
-              <div>
-                <dt className="is-pro">优点</dt>
-                <dd>{card.pros}</dd>
-              </div>
-              <div>
-                <dt className="is-con">缺点</dt>
-                <dd>{card.cons}</dd>
-              </div>
-              <div>
-                <dt className="is-fit">适合</dt>
-                <dd>{card.bestFor}</dd>
-              </div>
-            </dl>
+            <div className="pff-tags">
+              {card.tags.map((tag) => (
+                <span key={tag.label} className={`pff-tag is-${tag.tone}`}>
+                  {tag.label}
+                </span>
+              ))}
+            </div>
           </button>
         );
       })}
@@ -260,7 +268,7 @@ export function FormationPicker({
         <header className="pff-modal-head">
           <div>
             <h2>选择花田摆放阵型</h2>
-            <p className="pff-modal-sub">图示为 8×4 占位示意，后续会补充正式图片。切换后可立即重排查看效果。</p>
+            <p className="pff-modal-sub">点击任意阵型选择，切换后可立即重排查看效果。</p>
           </div>
           <button
             type="button"

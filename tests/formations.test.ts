@@ -327,10 +327,12 @@ describe('多阵型自动规划核心契约', () => {
     expect(ids.length).toBe(5);
     const emojiRe = /\p{Extended_Pictographic}/u;
     for (const card of FORMATION_CARDS) {
-      for (const field of [card.name, card.shortName, card.tagline, card.pros, card.cons, card.bestFor]) {
+      for (const field of [card.name, card.shortName, card.tagline, ...card.tags.map((t) => t.label)]) {
         expect(field.trim().length).toBeGreaterThan(0);
         expect(emojiRe.test(field)).toBe(false);
       }
+      expect(card.tags.some((t) => t.tone === 'pro')).toBe(true);
+      expect(card.tags.some((t) => t.tone === 'con')).toBe(true);
     }
     expect(FORMATION_CARDS.filter((card) => card.recommended).map((card) => card.id)).toEqual(['optimal']);
   });

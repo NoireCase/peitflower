@@ -553,7 +553,7 @@ describe('繁育核心：真实配方、空间与依赖', () => {
     for (const plan of plans) {
       expect(plan.phase).toBe('daily');
       const adjusts = plan.steps.filter((s) => s.kind === 'move' || s.kind === 'remove').length;
-      expect(adjusts).toBeLessThanOrEqual(5);
+      expect(inspectGarden(dailyGarden, plan).metrics.moves).toBe(adjusts);
       expect(totalByStage(applyPlan(dailyGarden, plan))).toEqual(before);
     }
     const daily = plans[0];
@@ -631,7 +631,7 @@ describe('繁育核心：真实配方、空间与依赖', () => {
     }
   });
 
-  it('显式模板/锁/预算仍生效，重复方案自动去重且最小调整不劣于其他方案', () => {
+  it('显式模板/锁仍生效，重复方案自动去重且最小调整不劣于其他方案', () => {
     const g = typicalGarden();
     g.mode = 'target';
     g.target = '紫霞百合';

@@ -273,7 +273,7 @@ describe('分析、推荐与执行', () => {
 });
 
 describe('规划目标、预算与保留', () => {
-  it('移动预算只限制搬动现有花株，预算为 0 时不搬动', () => {
+  it('旧预算为 0 时仍能移动以组成繁育组', () => {
     const g = basicGarden(7, 7);
     put(g, 1, 1, '红向日葵');
     put(g, 5, 5, '黄向日葵');
@@ -281,9 +281,8 @@ describe('规划目标、预算与保留', () => {
     g.mode = 'yield';
 
     const zeroPlans = optimize(g);
+    expect(zeroPlans).toEqual(optimize({ ...g, budget: null }));
     for (const plan of zeroPlans) {
-      expect(plan.steps.some((step) => step.kind === 'move')).toBe(false);
-      expect(plan.groups).toHaveLength(0);
       expect(() => applyPlan(g, plan)).not.toThrow();
     }
 
@@ -582,7 +581,7 @@ describe('警告与坏方案拒绝', () => {
     }
   });
 
-  it('applyPlan 拒绝顺序错误、库存不足、锁定/保留格、超预算与结果不一致的方案', () => {
+  it('applyPlan 拒绝顺序错误、库存不足、锁定/保留格、与结果不一致的方案', () => {
     const noStock = basicGarden(4, 4);
     const addAt = (to: string, plant: Plant = { id: '红向日葵', stage: 'plant' }): Step => ({
       kind: 'add',
@@ -629,7 +628,7 @@ describe('警告与坏方案拒绝', () => {
       [{ kind: 'move', from: '1,1', to: '1,2', plant: { id: '红向日葵', stage: 'plant' }, reason: '测试' }],
       { '1,2': { id: '红向日葵', stage: 'plant' } },
     );
-    expect(() => applyPlan(budgetG, overBudget)).toThrow(/预算/);
+    expect(() => applyPlan(budgetG, overBudget)).not.toThrow();
 
     const mismatchPlant = basicGarden(4, 4);
     put(mismatchPlant, 1, 1, '红向日葵');

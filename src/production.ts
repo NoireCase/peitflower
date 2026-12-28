@@ -58,7 +58,7 @@ export type ProductionSummary = {
   productionAdvancedMature: number;
   /** 非繁育的花苞数量。 */
   productionBuds: number;
-  /** 填充后仍可安全利用的空闲格数。 */
+  /** 按当前库存与布局仍可安全补种的空格数，未计入让位。 */
   safeEmptyRemaining: number;
   breedingGroups: number;
   pendingGroups: number;
@@ -372,6 +372,7 @@ type SafeCell = {
   fieldIndex: number;
   used: boolean;
   neighborSafeIndices: number[];
+  zoneSpecies?: string;
   minParentDist: number;
 };
 
@@ -435,7 +436,9 @@ function computeSafeCells(
     const lockedMix = !policy.mix && spSet.size > 1;
     const boundSpecies = !policy.mix && spSet.size === 1 ? [...spSet][0]! : null;
     const emptyNonMix = !policy.mix && spSet.size === 0;
-    if (lockedMix) continue;
+    const partition = lockedMix && allowsPartitionedMix(f, policy)
+      ? validateFieldPartitionedMix(f, layout, [...groups, ...cur, ...pend]) : null;
+    if (lockedMix && !partition?.ok) continue;
 
     const fieldIndex = fields.length;
     const safeCellIndices: number[] = [];
@@ -446,6 +449,9 @@ function computeSafeCells(
         if (!parentGeometry(f, policy, code, x, y, strictFm, skipBlank)) continue;
         if (!parentGeometry(f, policy, code, x, y, effFm, skipBlank)) continue;
         if (cellByKey.has(key)) continue;
+        const zoneSpecies = partition?.ok
+          ? partition.zones.find((z) => x - f.x >= z.startCol && x - f.x <= z.endCol)?.species : undefined;
+        if (lockedMix && !zoneSpecies) continue;
         let minParentDist = 9999;
         for (const pp of parentPoints) {
           const dist = Math.abs(pp.x - x) + Math.abs(pp.y - y);
@@ -461,6 +467,7 @@ function computeSafeCells(
           used: false,
           neighborSafeIndices: [],
           minParentDist,
+          zoneSpecies,
         });
         cellByKey.set(key, idx);
         safeCellIndices.push(idx);
@@ -581,12 +588,13 @@ export function summarizeProduction(
       a.id.localeCompare(b.id, 'zh-Hans-CN'),
   );
 
-  const allowDefaultPartition =
-    options?.allowDefaultPartition ??
-    ((g.mode === 'balanced' || g.mode === 'album') && !g.rules.isolate);
-  const { cells } = computeSafeCells(g, layout, cur, cur, pend, breedingParents, {
-    allowDefaultPartition,
+  // 同步模拟一次真实补种。几何空格中没有匹配库存、需要让位或会破坏配方的格子不算可补种。
+  const possible = fillProductionLayout(g, layout, cur, {
+    phase: 'daily',
+    allowDefaultPartition: options?.allowDefaultPartition ?? false,
     concreteFormation: options?.concreteFormation,
+    baseCur: cur,
+    basePend: pend,
   });
 
   return {
@@ -596,7 +604,7 @@ export function summarizeProduction(
     productionOrdinaryMature,
     productionAdvancedMature,
     productionBuds,
-    safeEmptyRemaining: cells.length,
+    safeEmptyRemaining: possible.addedSteps.filter(s => s.kind === 'add' && s.to && !layout[s.to]).length,
     breedingGroups: cur.length,
     pendingGroups: pend.length,
   };
@@ -610,14 +618,115 @@ function qualityRank(id: string): number {
   return 0;
 }
 
-/**
- * 在既有繁育布局之上执行生产填充（纯函数，不修改入参）：
- * 1. 严格保护所有当前组、等待组、有效繁育亲本的生花空位与邻接隔离空间；
- * 2. 优先用普通成熟花（quality === 'base'）执行动态均衡 Water-filling；
- * 3. 再将剩余安全空间分配给高级成熟花（blue/purple/gold）与花苞（均通过成熟后不杂交校验）；
- * 4. 填充后全量复核核心繁育不变量、严禁混种与库存守恒，任一失败自动回退原繁育布局。
- */
+/** 在繁育方案确定后、普通生产填充前安排金花。所有尝试只在副本上进行。 */
+export function growGoldBuds(
+  g: Garden, base: Layout, groups: readonly Group[], options: ProductionFillOptions,
+): ProductionFillResult | undefined {
+  const remaining = new Map<string, number>();
+  for (const [id, row] of Object.entries(g.stock)) {
+    if (row.bud && quality(id) === 'gold') remaining.set(id, row.bud);
+  }
+  for (const pl of Object.values(g.layout)) {
+    if (pl.stage === 'bud' && quality(pl.id) === 'gold') remaining.set(pl.id, (remaining.get(pl.id) ?? 0) + 1);
+  }
+  if (!remaining.size) return;
+  for (const pl of Object.values(base)) {
+    if (pl.stage === 'bud' && remaining.has(pl.id)) remaining.set(pl.id, remaining.get(pl.id)! - 1);
+  }
+  if (![...remaining.values()].some(n => n > 0)) return;
+
+  const draft = { ...g, layout: base };
+  const cur = options.baseCur ?? currentGroups(draft);
+  const pend = options.basePend ?? pendingGroups(draft, [...cur]);
+  const all = [...groups, ...cur, ...pend];
+  const { pairSet } = buildRecipeMaps(g);
+  const protectedKeys = collectBreedingParentKeys(g, base, groups, cur, pend, pairSet);
+  for (const group of all) protectedKeys.add(group.space);
+  for (const k of g.locks) protectedKeys.add(k);
+
+  // 未形成组的稀缺亲本也应保留，避免为育苗拆掉即将可用的图鉴或金花路线。
+  const available = new Map<string, number>();
+  for (const [id, row] of Object.entries(g.stock)) available.set(id, row.plant + row.bud);
+  for (const p of Object.values(g.layout)) {
+    if (p.stage === 'plant' || p.stage === 'bud') available.set(p.id, (available.get(p.id) ?? 0) + 1);
+  }
+  const required = new Map<string, number>();
+  for (const r of usableRecipes(g)) {
+    if (g.album.includes(r.child) && quality(r.child) !== 'gold') continue;
+    if (available.get(r.b)) required.set(r.a, Math.max(required.get(r.a) ?? 0, r.a === r.b ? 2 : 1));
+    if (available.get(r.a)) required.set(r.b, Math.max(required.get(r.b) ?? 0, r.a === r.b ? 2 : 1));
+  }
+  const layout = cloneLayout(base);
+  const addedSteps: Step[] = [];
+  const sites: Array<{ key: string; field: Field; policy: Policy; x: number; y: number; rank: number }> = [];
+  for (const field of g.fields) {
+    const policy = policyFor(g, field);
+    if (field.locked || (policy.role !== 'nursery' && !isBreedingField(policy))) continue;
+    for (let x = field.x; x < field.x + field.w; x++) {
+      for (let y = field.y; y < field.y + field.h; y++) {
+        const key = coordKey(x, y);
+        const old = base[key];
+        if (protectedKeys.has(key) || g.tiles[key] !== undefined) continue;
+        if (old && (old.stage !== 'plant' || !isOrdinaryFlower(old.id) || policy.purposeLocked)) continue;
+        sites.push({ key, field, policy, x, y, rank: old ? 2 : policy.role === 'nursery' ? 0 : 1 });
+      }
+    }
+  }
+
+  // 先用所有安全空位，再回收未配对的普通生产株。回收后仍归库存，保留后续繁育资格。
+  let addedCount = 0;
+  for (const { key, field, policy, x, y } of sites.sort((a, b) => a.rank - b.rank)) {
+    if (!remaining.size) break;
+    for (const [id, n] of remaining) {
+      if (n <= 0) continue;
+      if (!plantCellAllowsWithOverflow(g, field, policy, fieldCode(g, field), x, y, id, options.allowDefaultPartition)) continue;
+      const old = layout[key];
+      if (old && (available.get(old.id) ?? 0) <= (required.get(old.id) ?? 0)) continue;
+      const plant: Plant = { id, stage: 'bud' };
+      const conflict = Object.entries(layout).some(([k, other]) => {
+        if (k === key) return false;
+        if (!policy.mix && !allowsPartitionedMix(field, policy) && speciesOf(id) !== speciesOf(other.id)) {
+          const pt = parseKey(k);
+          if (pt && pt.x >= field.x && pt.x < field.x + field.w && pt.y >= field.y && pt.y < field.y + field.h) return true;
+        }
+        return (pairSet.has(pairLookupKey(id, other.id)) || (g.rules.isolate && protectedKeys.has(k))) && neighbors(g, key, k);
+      });
+      if (conflict) continue;
+      layout[key] = plant;
+      if (allowsPartitionedMix(field, policy) && !validateFieldPartitionedMix(field, layout, all).ok) {
+        if (old) layout[key] = old;
+        else delete layout[key];
+        continue;
+      }
+      if (old) available.set(old.id, (available.get(old.id) ?? 0) - 1);
+      if (old) addedSteps.push({ kind: 'remove', from: key, plant: old, reason: '普通生产花为金花育苗让位' });
+      addedSteps.push({ kind: 'add', to: key, plant, reason: '金花花苞优先育苗' });
+      if (n === 1) remaining.delete(id);
+      else remaining.set(id, n - 1);
+      addedCount++;
+      break;
+    }
+  }
+  if (!addedCount) return;
+  const after = { ...g, layout };
+  const afterCur = currentGroups(after);
+  const afterPend = pendingGroups(after, afterCur);
+  if (JSON.stringify([cur, pend]) !== JSON.stringify([afterCur, afterPend])) return;
+  return { layout, addedSteps, addedCount, usedFallback: false, afterCur };
+}
+
 export function fillProductionLayout(
+  g: Garden, layout: Layout, groups: readonly Group[], options: ProductionFillOptions,
+): ProductionFillResult {
+  const gold = growGoldBuds(g, layout, groups, options);
+  const fill = fillRemaining(g, gold?.layout ?? layout, groups, options);
+  if (!gold) return fill;
+  if (fill.usedFallback) return gold;
+  return { ...fill, addedCount: gold.addedCount + fill.addedCount,
+    addedSteps: [...gold.addedSteps, ...fill.addedSteps] };
+}
+
+function fillRemaining(
   g: Garden,
   baseLayout: Layout,
   baseGroups: readonly Group[],
@@ -683,7 +792,7 @@ export function fillProductionLayout(
     allowDefaultPartition: options.allowDefaultPartition,
     concreteFormation: options.concreteFormation,
   });
-  if (cells.length === 0) {
+  if (cells.length === 0 && !g.fields.some(f => allowsPartitionedMix(f, policyFor(g, f)))) {
     return { layout: cloneLayout(baseLayout), addedSteps: [], addedCount: 0, usedFallback: false };
   }
 
@@ -736,6 +845,7 @@ export function fillProductionLayout(
     for (let ci = 0; ci < cells.length; ci += 1) {
       const cell = cells[ci]!;
       const fi = fields[cell.fieldIndex]!;
+      if (cell.zoneSpecies && cell.zoneSpecies !== sp) continue;
       if (!fi.policy.mix && fi.boundSpecies !== null && fi.boundSpecies !== sp) continue;
       if (!policyAllowsItem(fi.policy, id)) continue;
       if (!plantCellAllowsWithOverflow(g, fi.field, fi.policy, fi.code, cell.x, cell.y, id, options.allowDefaultPartition, fi.effFm)) {
@@ -956,7 +1066,7 @@ export function fillProductionLayout(
     totalWithBudById.set(id, (totalWithBudById.get(id) ?? 0) + 1);
     addedSteps.push({ kind: 'add', to: cell.key, plant: { id, stage }, reason });
 
-    if (!fi.policy.mix && fi.boundSpecies === null) {
+    if (!fi.lockedMix && !fi.policy.mix && fi.boundSpecies === null) {
       const sp = speciesOf(id);
       fi.boundSpecies = sp;
       for (let oi = 0; oi < allRemIds.length; oi += 1) {

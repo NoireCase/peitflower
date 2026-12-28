@@ -2,11 +2,11 @@ import { it, vi } from 'vitest';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
-import { parseSave, record, confirmPlan, checkpoint, backupInitial, gardenKey } from '../src/store';
+import { parseSave, record, confirmPlan, checkpoint, gardenKey } from '../src/store';
 import { optimize, applyPlan } from '../src/engine';
 import { currentGroups, pendingGroups, inspectGarden } from '../src/inspection';
 import { buildTasks, recipeKey, speciesOf } from '../src/tasks';
-import { flowers, quality } from '../src/data';
+import { flowers, quality, fresh, empty } from '../src/data';
 import type { Garden, Plan, Save, Stage } from '../src/model';
 
 const ROOT = process.cwd();
@@ -33,7 +33,6 @@ function countStage(s: Save): { plant: number; bud: number; seedling: number; se
 function buildDay0(): Save {
   let s = parseSave(readFileSync(INPUT, 'utf-8'));
   s = { ...s, garden: { ...s.garden, formation: 'rows' } };
-  s = backupInitial(s);
   const plans = optimize(s.garden, 'initial');
   const suggestion: Save = { ...s, plans, selected: 0, checked: [], planKey: gardenKey(s.garden) };
   let confirmed = confirmPlan(suggestion);
@@ -203,7 +202,6 @@ it('专项对照测试：7 个独立存档副本场景', () => {
   {
     const presentIds = [...new Set(Object.values(day0.garden.layout).map((p) => p.id))].sort();
     for (let round = 0; round < 3; round += 1) {
-      // 每日预算改为按累计调整计算后，满载准备的多轮确认分别放在不同模拟日期，避免同一日超预算。
       vi.setSystemTime(new Date(2026, 11, 19 + round, 9, 0, 0));
       const items: Array<{ id: string; stage: Stage; qty: number }> = [];
       for (let i = 0; i < 80; i += 1) {
@@ -219,12 +217,11 @@ it('专项对照测试：7 个独立存档副本场景', () => {
   vi.setSystemTime(new Date(2026, 11, 18, 9, 0, 0));
   const fullLayout = Object.keys(full.garden.layout).length;
   const fullBefore = { layout: fullLayout, stock: totalOf(full) - fullLayout, total: totalOf(full), groups: currentGroups(full.garden).length, pending: pendingGroups(full.garden).length };
-  // 5. 花田满载后新增稀有花卉（优先金/紫品质、田间尚无的新花）
+  // 5. 满载基线和两个可穷举的金花育苗对照。
   {
     const present = new Set(Object.values(full.garden.layout).map((p) => p.id));
     const rare = flowers
-      .filter((f) => !present.has(f.id))
-      .filter((f) => f.id !== '黄百合')
+      .filter((f) => !present.has(f.id) && quality(f.id) === 'gold')
       .sort((a, b) => {
         const qa = quality(a.id) === 'gold' ? 0 : quality(a.id) === 'purple' ? 1 : 2;
         const qb = quality(b.id) === 'gold' ? 0 : quality(b.id) === 'purple' ? 1 : 2;
@@ -240,20 +237,44 @@ it('专项对照测试：7 个独立存档副本场景', () => {
     const r = confirmFirst(s, plans);
     const rejected = [...new Set(removes.map((x) => x.plant.id))];
     const after = { layout: Object.keys(r.save.garden.layout).length, groups: currentGroups(r.save.garden).length, pending: pendingGroups(r.save.garden).length, rareInField: Object.values(r.save.garden.layout).filter((p) => p.id === rare.id).length };
-    const removable = removes.filter((x) => x.reason.includes('让位') || x.reason.includes('低优先级'));
+    const removable = removes.filter(x => x.reason.includes('金花育苗'));
+    const safelyDeferred = chosen.warnings.some(w => w.includes(rare.id) && w.includes('暂留背包')) &&
+      r.save.garden.stock[rare.id]?.bud === s.garden.stock[rare.id]?.bud;
+    // 大园被称为满载时仍可能存在合法空位，另用一块真实满田验证必须让位和必须保留两条分支。
+    const tiny = fresh();
+    const g = tiny.garden;
+    g.fields = [{ id: 'a', name: '育苗对照', x: 1, y: 1, w: 2, h: 2, locked: false }];
+    g.formation = 'dense';
+    const gold = '寒霜冰凌花';
+    g.stock[gold] = { ...empty(), bud: 1 };
+    for (const k of ['1,1','1,2','2,1','2,2']) g.layout[k] = { id:'白冰凌花', stage:'plant' };
+    const released = confirmFirst(tiny, optimize(g,'daily'));
+    const replaced = released.plan.steps.some(step => step.kind === 'remove' && step.plant.id === '白冰凌花') &&
+      Object.values(released.save.garden.layout).some(p => p.id === gold && p.stage === 'bud') &&
+      totalOf(released.save) === totalOf(tiny);
+    g.layout['2,1'] = { id:'浅蓝冰凌花', stage:'plant' };
+    delete g.layout['2,2'];
+    g.locks = ['1,2'];
+    const protectedPlan = confirmFirst(tiny, optimize(g,'daily'));
+    const kept = protectedPlan.plan.steps.length === 0 && protectedPlan.plan.groups.some(group => group.child === gold) &&
+      protectedPlan.plan.warnings.some(w => w.includes(gold) && w.includes('暂留背包')) &&
+      totalOf(protectedPlan.save) === totalOf(tiny);
+    const intact = replaced && kept && after.groups >= before.groups && after.pending >= before.pending &&
+      removable.every(x => quality(x.plant.id) === 'base' && x.plant.stage === 'plant') &&
+      totalOf(r.save) === before.total + 1;
     results.push({
-      id: '05-花田满载后新增稀有花卉',
+      id: '05-满田金花花苞与关键亲本保护',
       scenario: `满载基线（在田 ${fullLayout} 株）新增田间未出现的稀有花「${rare.id}」花苞 1 株，检查价值回收`,
       input: { rareFlower: rare.id, rareQuality: quality(rare.id), added: [{ id: rare.id, stage: 'bud', qty: 1 }], before },
       output: {
         plan: planSummary(r.plan), adds, removes, after,
-        recycledFlowers: rejected,
+        recycledFlowers: rejected, control: { replaced, kept },
         valueRecycleSteps: removable.length,
         conservation: { expected: before.total + 1, actual: totalOf(r.save), ok: totalOf(r.save) === before.total + 1 },
       },
-      conclusion: removes.length > 0 && after.rareInField > 0
-        ? `通过：满载时新增稀有花「${rare.id}」通过回收低优先级 ${rejected.join('、')} 获得位置（移除 ${removes.length}、新增 ${adds.length}，库存守恒）`
-        : `部分/失败：移除 ${removes.length}，稀有花在田 ${after.rareInField}；需检查满载状态（在田 ${fullLayout}）`,
+      conclusion: intact && (after.rareInField > 0 || safelyDeferred)
+        ? `通过：金花「${rare.id}」${after.rareInField ? '已育苗' : '无安全位置，留库并显示原因'}，普通花让位 ${removable.length}，繁育及库存检查通过`
+        : '失败：金花未解释留库或损失繁育机会、库存',
       inputSave: s,
       plan: r.plan,
     });

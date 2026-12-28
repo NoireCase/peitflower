@@ -1,3 +1,4 @@
+import { inspectGarden } from '../src/inspection';
 import { test, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { parseSave } from '../src/store';
@@ -199,7 +200,7 @@ test('固定回归 Day12：未配对已有花株重排可激活未解锁寒霜�
   const plan = plans[0]!;
   expect(plan.phase).toBe('daily');
   const adjustments = plan.steps.filter((x) => x.kind === 'move' || x.kind === 'remove').length;
-  expect(adjustments).toBeLessThanOrEqual(g.budget ?? 5);
+  expect(inspectGarden(g, plan).metrics.moves).toBe(adjustments);
   const applied = applyPlan(g, plan);
   const afterCur = currentGroups(applied);
   expect(afterCur.length).toBeGreaterThan(beforeCur.length);
@@ -226,7 +227,7 @@ test('固定回归 Day14：利用临时空格完成局部连续调整，新增 3
   const plans = optimize(g, 'daily');
   const plan = plans[0]!;
   const adjustments = plan.steps.filter((x) => x.kind === 'move' || x.kind === 'remove').length;
-  expect(adjustments).toBeLessThanOrEqual(g.budget ?? 5);
+  expect(inspectGarden(g, plan).metrics.moves).toBe(adjustments);
   const applied = applyPlan(g, plan);
   const afterCur = currentGroups(applied);
   expect(afterCur.length).toBeGreaterThan(beforeCur.length);
@@ -255,8 +256,8 @@ test('已出现同种花卉的新增亲本不会因 fieldIdCounts 被排除：Da
   expect(afterPend.length).toBeGreaterThan(beforePend.length);
 });
 
-test('未变化稳定存档再次规划若返回 0 步，独立搜索确认预算内无改进；非 0 步则确有收益', () => {
-  // 使用 Day12 原始副本确认后状态，验证 0 步只在无预算内改进时出现
+test('未变化稳定存档再次规划若返回 0 步，独立搜索确认无改进；非 0 步则确有收益', () => {
+  // 使用 Day12 原始副本确认后状态，验证 0 步只在无改进时出现
   const s = loadFixture(12);
   const g = s.garden;
   const plan = optimize(g, 'daily')[0]!;

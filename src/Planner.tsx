@@ -1,11 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   ArrowRight,
   Award,
   BookOpen,
   Check,
   ChevronDown,
   LayoutGrid,
+  Lock,
+  LockOpen,
+  Pencil,
   RefreshCw,
   Search,
   SlidersHorizontal,
@@ -14,30 +18,121 @@ import {
   X,
 } from 'lucide-react';
 import { Bloom, type Props } from './ui';
-import type { Formation, Garden, Group, Mode, Phase, Plan, Plant, Recipe, Rules, Stage, Step, Tile } from './model';
+import type { BoundaryMode, Formation, Garden, Group, Mode, Phase, Plan, Plant, Policy, Recipe, Rules, Stage, Step, Template, Tile } from './model';
 import { flowers, isTerminalFlower, modes, quality, stages, today } from './data';
 import { inspectGarden } from './inspection';
-import { buildTasks, fieldCode, goalGroupsOf, speciesOf } from './tasks';
+import { buildTasks, fieldCode, goalGroupsOf, policyFor, speciesOf } from './tasks';
 import { summarizeAdjustments } from './adjustments';
-import { changed, confirmPlan, dailyRemainingBudget, isDailyGainEntry } from './store';
+import { changed, executeRecommendation, isDailyGainEntry } from './store';
 import { FieldEditor } from './FieldEditor';
-import { FieldInspector, analyzeFieldHeatmap, shortFlowerName } from './FieldInspector';
-import { Diagnostics, RegionSettings } from './PlanningTools';
+import { FieldInspector, analyzeFieldHeatmap, shortFlowerName, type InspectorViewMode } from './FieldInspector';
+import { Diagnostics } from './PlanningTools';
 import { FormationPicker, formationCardOf } from './FormationPicker';
 import { HarvestBar } from './HarvestBar';
 import { summarizeProduction } from './production';
+import { predictSpawnSlots } from './spawnPredict';
+import { isTourDone, isTourReplayRequested, markTourDone, clearTourReplay } from './tour';
+import { TourOverlay, type TourStepDef } from './TourOverlay';
+import { loadViewPrefs, patchViewPrefs, type SavedSideTab } from './viewPrefs';
 import './planner.css';
+
+const SPECIES_LIST: string[] = Array.from(new Set(flowers.map((f) => f.species)));
+const PRIMARY_MODES: ReadonlyArray<{ id: Mode; title: string; desc: string }> = [
+  { id: 'balanced', title: '均衡开图鉴', desc: '推荐默认，兼顾金花与未解锁' },
+  { id: 'gold', title: '优先冲金花', desc: '尽量把资源倾斜给金花路线' },
+  { id: 'target', title: '定向刷指定花', desc: '集中培育你指定的 1 种花' },
+];
+const EXTRA_MODES: Mode[] = ['purple', 'rare', 'least', 'multi'];
+const ADVANCED_TEMPLATES: ReadonlyArray<{ value: Template; label: string }> = [
+  { value: 'auto', label: '跟随全局阵型（推荐）' },
+  { value: 'rows', label: '严格隔行种植' },
+  { value: 'channels', label: '三行通道种植' },
+  { value: 'checker', label: '棋盘式种植' },
+  { value: 'dense', label: '密集杂交阵' },
+  { value: 'rare', label: '稀有亲本小型阵' },
+  { value: 'storage', label: '备用亲本储存阵' },
+];
+
+function getStorage(): Storage | null {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildTourSteps(
+  hasPendingPlan: boolean,
+  firstFieldName: string,
+  tourPanTried: boolean,
+): TourStepDef[] {
+  return [
+    {
+      targetSelector: '[data-tour="map-stage"]',
+      title: `先看「${firstFieldName}」怎么摆`,
+      clickBeforeNextSelector: '[data-tour="back-to-overview"]',
+      bullets: [
+        ['已按你的花朵自动规划好，优先帮你开', { hl: '金花和新图鉴' }, '。'],
+        ['在', { hl: '判定热力' }, '里：颜色越深（黄→红→紫），代表周围出新花的机会越多。'],
+        ['标着', { hl: '采' }, '的是多余普通花，负责每天摘花染色，不耽误杂交。'],
+      ],
+    },
+    {
+      targetSelector: '[data-tour="map-stage"]',
+      title: '全园怎么看、怎么操作',
+      clickBeforeNextSelector: '[data-tour="first-field-btn"]',
+      interactionPrompt: '试试看：在地图上按住鼠标右键拖动，或滚轮缩放',
+      interactionDoneLabel: '太棒了！地图操作已掌握',
+      interactionCompleted: tourPanTried,
+      bullets: [
+        ['按住', { hl: '鼠标右键拖动' }, '地图，', { hl: '滚轮' }, '直接放大缩小。'],
+        [{ hl: '左键点任意农田' }, '就能直接进入单块田看大图细节。'],
+        [{ hl: '绿色虚线框' }, '是出苗空位（带金点能出金花或新图鉴），悬停即可预览。'],
+      ],
+    },
+    {
+      targetSelector: '[data-tour="side-panel"]',
+      title: hasPendingPlan ? '摆好一块打个勾，最后确认' : '这里看进度和培育目标',
+      bullets: hasPendingPlan
+        ? [
+            ['右侧', { hl: '按田块照着摆' }, '，每摆完一块就打个勾。'],
+            ['游戏里全部摆好后，点底部黄按钮', { hl: '确认生效' }, '才会更新手账和库存。'],
+          ]
+        : [
+            ['右侧可切换', { hl: '进度 / 目标' }, '，随时掌握图鉴收集和培育方向。'],
+            ['点顶部', { hl: '今日微调' }, '或', { hl: '更多 → 全园重排' }, '，这里会变成摆花清单。'],
+          ],
+    },
+    {
+      targetSelector: '[data-tour="harvest-bar"]',
+      title: '每天收新花从这里记',
+      bullets: [
+        ['有昨日花苞开了就点', { hl: '昨日花苞已开花' }, '，收了新花点', { hl: '录入今日收获' }, '。'],
+        ['桌面版还能直接点', { hl: '识图同步' }, '，扫完游戏背包自动记入。'],
+        ['记完点', { hl: '今日微调' }, '，系统会尽量少搬花帮你补位。'],
+      ],
+    },
+    {
+      targetSelector: '[data-tour="top-nav"]',
+      title: '顶部只有 3 个常用入口',
+      nextLabel: '开始种花',
+      bullets: [
+        [{ hl: '问田' }, '：每天打卡、看农田和规划摆法。'],
+        [{ hl: '背包与图鉴' }, '：按花系改数量、查图鉴收集进度与杂交配方。'],
+        [{ hl: '设置' }, '：导入导出备份、回退历史记录，或随时重看本引导。'],
+      ],
+    },
+  ];
+}
 
 type View = 'actual' | 'plan' | 'diff';
 
 const STAGES: Stage[] = ['seed', 'seedling', 'bud', 'plant'];
-const MODES: Mode[] = ['balanced', 'gold', 'purple', 'target', 'rare', 'least', 'multi'];
 const VIEWS: [View, string][] = [
-  ['actual', '当前农田'],
-  ['plan', '推荐摆法'],
-  ['diff', '变动位置'],
+  ['actual', '当前'],
+  ['plan', '推荐'],
+  ['diff', '变动'],
 ];
-const TILE_LABEL: Record<Tile, string> = { road: '道路', block: '障碍', off: '禁用', reserve: '预留' };
 const FLOWER_MAP = new Map(flowers.map((f) => [f.id, f] as const));
 const RARE_NEW_MARK = '｜今日稀有新增';
 const FLOWER_IDS_BY_LENGTH = flowers.map((f) => f.id).sort((a, b) => b.length - a.length);
@@ -142,13 +237,6 @@ function findRecipe(recipes: Garden['recipes'], a: string, b: string, child: str
   return recipes.find((r) => r.child === child && ((r.a === a && r.b === b) || (r.a === b && r.b === a)));
 }
 
-function parseBudget(text: string, fallback: number | null): number | null {
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  const n = Number(trimmed);
-  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
-}
-
 type FieldBlockCard = {
   fieldId: string;
   name: string;
@@ -168,33 +256,85 @@ export function Planner(props: PlannerProps) {
   const plan = selectedIndex >= 0 ? plans[selectedIndex] : undefined;
   const hasPlan = Boolean(plan);
 
+  const initialPrefs = useMemo(() => loadViewPrefs(getStorage()), []);
   const [pos, setPos] = useState('');
   const [view, setView] = useState<View>(() => {
     if (!hasPlan) return 'actual';
-    return plan?.phase === 'daily' ? 'diff' : 'plan';
+    return initialPrefs.view !== 'actual' ? initialPrefs.view : (plan?.phase === 'daily' ? 'diff' : 'plan');
   });
-  const [sideTab, setSideTab] = useState<'adjust' | 'overview'>(() =>
-    plan && plan.steps.length > 0 ? 'adjust' : 'overview',
-  );
-  const [diag, setDiag] = useState(false);
+  const [sideTab, setSideTab] = useState<SavedSideTab>(() => {
+    if (plan && plan.steps.length > 0) {
+      return initialPrefs.sideTab;
+    }
+    return initialPrefs.sideTab === 'targets' ? 'targets' : 'overview';
+  });
   const [only, setOnly] = useState(false);
   const [showBorders, setShowBorders] = useState(false);
-  const [budgetText, setBudgetText] = useState(() => (g.budget === null ? '' : String(g.budget)));
+  const [editToolsOpen, setEditToolsOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [drawer, setDrawer] = useState<'settings' | 'region' | null>(null);
+  const [drawerTab, setDrawerTab] = useState<'fields' | 'rules' | 'diag'>('fields');
+  const [drawerFieldId, setDrawerFieldId] = useState('');
+  const [drawerFieldQuery, setDrawerFieldQuery] = useState('');
+  const [fieldPickerOpen, setFieldPickerOpen] = useState(false);
+  const [fieldPickerQuery, setFieldPickerQuery] = useState('');
   const [formationOpen, setFormationOpen] = useState(false);
   const [doneFields, setDoneFields] = useState<Set<string>>(() => new Set());
   const [isoOpen, setIsoOpen] = useState(false);
   const [prodOpen, setProdOpen] = useState(false);
+  const [inspectorMode, setInspectorMode] = useState<InspectorViewMode>(initialPrefs.inspectorMode);
+  const [tourPanTried, setTourPanTried] = useState(false);
+  const [tourStep, setTourStep] = useState<number | null>(() => {
+    const st = getStorage();
+    if (g.fields.length === 0) return null;
+    if (isTourReplayRequested(st)) return 0;
+    if (isTourDone(st)) return null;
+    const layoutCount = Object.keys(g.layout).length;
+    const pendingPlan = Boolean(plan && plan.steps.length > 0);
+    // 已有配置好的在田花且没有新方案时，不强弹新手引导
+    if (layoutCount > 0 && !pendingPlan) {
+      markTourDone(st);
+      return null;
+    }
+    return pendingPlan ? 0 : null;
+  });
   const [focusedFieldId, setFocusedFieldId] = useState<string | null>(() => {
+    if (initialPrefs.focusedFieldId && g.fields.some((f) => f.id === initialPrefs.focusedFieldId)) {
+      return initialPrefs.focusedFieldId;
+    }
     if (g.fields.length === 1 && g.fields[0] && g.fields[0].w <= 24 && g.fields[0].h <= 24) {
       return g.fields[0].id;
     }
     return null;
   });
 
+  const selectField = (fid: string | null, persist = true) => {
+    setFocusedFieldId(fid);
+    setPos('');
+    if (persist) {
+      patchViewPrefs(getStorage(), { focusedFieldId: fid });
+    }
+  };
+
+  const changeSideTab = (next: SavedSideTab) => {
+    setSideTab(next);
+    patchViewPrefs(getStorage(), { sideTab: next });
+  };
+
+  const changeInspectorMode = (next: InspectorViewMode) => {
+    setInspectorMode(next);
+    patchViewPrefs(getStorage(), { inspectorMode: next });
+  };
+
+  useEffect(() => {
+    if (focusedFieldId && !g.fields.some((f) => f.id === focusedFieldId)) {
+      selectField(null, true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [g.fields]);
+
   const prevHasPlan = useRef(hasPlan);
   const prevPlans = useRef(plans);
-  const lastBudgetRef = useRef(g.budget ?? 5);
 
   const actualReport = useMemo(() => inspectGarden(g), [g]);
   const planReports = useMemo(() => plans.map((p) => inspectGarden(g, p)), [g, plans]);
@@ -230,22 +370,22 @@ export function Planner(props: PlannerProps) {
     if (!hasPlan) {
       if (only) setOnly(false);
       setDoneFields(new Set());
-      setSideTab('overview');
+      setSideTab((cur) => (cur === 'adjust' ? 'overview' : cur));
       return;
     }
     if (arrived || plansChanged) {
-      setDiag(false);
       setDoneFields(new Set());
       const cur = plans[Math.min(Math.max(s.selected, 0), plans.length - 1)];
-      setView(cur?.phase === 'daily' ? 'diff' : 'plan');
-      setSideTab(cur && cur.steps.length > 0 ? 'adjust' : 'overview');
+      const nextView: View = cur?.phase === 'daily' ? 'diff' : 'plan';
+      setView(nextView);
+      patchViewPrefs(getStorage(), { view: nextView });
+      if (cur && cur.steps.length > 0) {
+        changeSideTab('adjust');
+      } else {
+        setSideTab((prev) => (prev === 'adjust' ? 'overview' : prev));
+      }
     }
   }, [plans, hasPlan, only, s.selected]);
-
-  useEffect(() => {
-    setBudgetText(g.budget === null ? '' : String(g.budget));
-    if (g.budget !== null) lastBudgetRef.current = g.budget;
-  }, [g.budget]);
 
   useEffect(() => {
     setDrawer(null);
@@ -274,6 +414,11 @@ export function Planner(props: PlannerProps) {
 
   const steps = plan?.steps ?? [];
   const detailLayout = showPlan && plan ? plan.layout : g.layout;
+  const viewSpawnMap = useMemo(
+    () => predictSpawnSlots(g, detailLayout, albumSet),
+    [g, detailLayout, albumSet],
+  );
+  const selectedSpawnInfo = pos && !detailLayout[pos] ? viewSpawnMap.get(pos) : undefined;
 
   const posGroups = pos
     ? viewReport.groups
@@ -466,35 +611,12 @@ export function Planner(props: PlannerProps) {
 
   const goalGroups = goalGroupsOf(g);
 
-  const currentBudget = (): number | null => (g.budget === null ? null : parseBudget(budgetText, g.budget));
-
   const commitGarden = (patch: Partial<Garden>) => {
-    const budget = currentBudget();
-    if (budget !== null) lastBudgetRef.current = budget;
-    update(changed(s, { ...g, ...patch, budget }));
+    update(changed(s, { ...g, ...patch }));
   };
 
   const commitRules = (patch: Partial<Rules>) => {
     commitGarden({ rules: { ...g.rules, ...patch } });
-  };
-
-  const commitBudget = () => {
-    const next = parseBudget(budgetText, g.budget);
-    setBudgetText(next === null ? '' : String(next));
-    if (next !== null) lastBudgetRef.current = next;
-    if (next !== g.budget) update(changed(s, { ...g, budget: next }));
-  };
-
-  const toggleUnlimited = (checked: boolean) => {
-    if (checked) {
-      setBudgetText('');
-      if (g.budget !== null) update(changed(s, { ...g, budget: null }));
-    } else {
-      const next = lastBudgetRef.current;
-      setBudgetText(String(next));
-      if (g.budget !== null) return;
-      update(changed(s, { ...g, budget: next }));
-    }
   };
 
   const toggleTarget = (id: string) => {
@@ -505,22 +627,24 @@ export function Planner(props: PlannerProps) {
   const changeView = (next: View) => {
     if (next !== 'actual' && !hasPlan) return;
     setView(next);
-    if (next !== 'actual') setDiag(false);
+    patchViewPrefs(getStorage(), { view: next });
     if (next === 'actual') {
       setOnly(false);
-      setSideTab('overview');
+      if (sideTab === 'adjust') changeSideTab('overview');
     } else if (plan && plan.steps.length > 0) {
-      setSideTab('adjust');
+      setEditToolsOpen(false);
+      changeSideTab('adjust');
     }
   };
 
   const choosePlan = (index: number) => {
-    setDiag(false);
     setDoneFields(new Set());
     if (index !== s.selected) update({ ...s, selected: index, checked: [] });
     const nextPlan = plans[index];
-    setView(nextPlan?.phase === 'daily' ? 'diff' : 'plan');
-    setSideTab(nextPlan && nextPlan.steps.length > 0 ? 'adjust' : 'overview');
+    const nextView: View = nextPlan?.phase === 'daily' ? 'diff' : 'plan';
+    setView(nextView);
+    patchViewPrefs(getStorage(), { view: nextView });
+    changeSideTab(nextPlan && nextPlan.steps.length > 0 ? 'adjust' : 'overview');
   };
 
   const handleDismissPlan = () => {
@@ -529,23 +653,18 @@ export function Planner(props: PlannerProps) {
     setDoneFields(new Set());
     setOnly(false);
     setView('actual');
+    patchViewPrefs(getStorage(), { view: 'actual', sideTab: 'overview' });
     setSideTab('overview');
   };
 
-  const handleConfirmOneClick = () => {
+  const handleConfirmOneClick = async () => {
     if (!plan) return;
     if (steps.length === 0) return;
     try {
-      const remaining = dailyRemainingBudget(s);
-      const needed = steps.filter((step) => step.kind === 'move' || step.kind === 'remove').length;
-      if (plan.phase !== 'initial' && remaining !== null && needed > remaining) {
-        notify(`超出今日微调步数上限（剩余 ${remaining}，本方案需 ${needed}）`);
-        return;
-      }
-      const prepared = { ...s, selected: selectedIndex, checked: steps.map((_, i) => i) };
-      update(confirmPlan(prepared));
+      if (!(await executeRecommendation(s, (message) => window.confirm(message), props.commit))) return;
       setDoneFields(new Set());
       setView('actual');
+      patchViewPrefs(getStorage(), { view: 'actual', sideTab: 'overview' });
       setSideTab('overview');
       notify(plan.phase === 'initial' ? '全园新摆法已生效并存档' : '今日微调已确认生效');
     } catch (err) {
@@ -574,28 +693,14 @@ export function Planner(props: PlannerProps) {
       notify('请先允许成熟花株参与杂交');
       return;
     }
-    const dailyBudget = phase === 'daily' ? currentBudget() : g.budget;
-    if (
-      phase === 'initial' &&
-      Object.keys(g.layout).length > 0 &&
-      !window.confirm('全园重排会先自动备份当前花田，生成新摆法后再由你确认生效。继续吗？')
-    ) {
-      return;
-    }
-    if (phase === 'daily') {
-      if (dailyBudget !== null) lastBudgetRef.current = dailyBudget;
-      setBudgetText(dailyBudget === null ? '' : String(dailyBudget));
-    }
     const nextGarden: Garden = {
       ...g,
       formation: formationOverride ?? activeFormation,
       target: g.mode === 'target' ? target : g.target,
-      budget: dailyBudget,
     };
     if (targets === undefined) delete nextGarden.targets;
     else nextGarden.targets = targets;
     setFormationOpen(false);
-    setDiag(false);
     setView(phase === 'daily' ? 'diff' : 'plan');
     generate({ ...changed(s, nextGarden), selected: 0, checked: [] }, phase);
   };
@@ -621,10 +726,98 @@ export function Planner(props: PlannerProps) {
     });
   };
 
+  const hasPendingPlan = Boolean(plan && steps.length > 0);
+  const firstPendingFieldId = fieldBlocks.find((b) => !doneFields.has(b.fieldId))?.fieldId
+    ?? fieldBlocks[0]?.fieldId
+    ?? g.fields[0]?.id
+    ?? null;
+  const firstFieldName = g.fields.find((f) => f.id === firstPendingFieldId)?.name ?? '第 1 块农田';
+  const tourSteps = useMemo(
+    () => buildTourSteps(hasPendingPlan, firstFieldName, tourPanTried),
+    [hasPendingPlan, firstFieldName, tourPanTried],
+  );
+
+  // 清除重看标记；首次新开园且无在田花、生成方案后自动启动一次引导
+  useEffect(() => {
+    const st = getStorage();
+    if (isTourReplayRequested(st)) {
+      clearTourReplay(st);
+      if (g.fields.length > 0) setTourStep(0);
+    } else if (
+      tourStep === null &&
+      !isTourDone(st) &&
+      g.fields.length > 0 &&
+      Object.keys(g.layout).length === 0 &&
+      hasPendingPlan
+    ) {
+      setTourStep(0);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasPendingPlan, g.fields.length]);
+
+  // 引导联动：第 1 步定位第一块待摆田（判定热力）→ 第 2 步全园总览（练习拖动/缩放）→ 第 3/4/5 步回到第一块待摆田
+  useEffect(() => {
+    if (tourStep === null) return;
+    if (tourStep === 0 && firstPendingFieldId) {
+      selectField(firstPendingFieldId, false);
+      setInspectorMode('heat');
+    } else if (tourStep === 1) {
+      setTourPanTried(false);
+      setEditToolsOpen(false);
+      selectField(null, false);
+    } else if (tourStep >= 2 && firstPendingFieldId) {
+      selectField(firstPendingFieldId, false);
+      setInspectorMode('flowers');
+      if (tourStep === 2 && hasPendingPlan) setSideTab('adjust');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tourStep]);
+
+  const finishTour = () => {
+    markTourDone(getStorage());
+    setTourStep(null);
+    setInspectorMode('flowers');
+    patchViewPrefs(getStorage(), { focusedFieldId, inspectorMode: 'flowers' });
+  };
+
+  const advanceTour = () => {
+    if (tourStep === null) return;
+    if (tourStep >= tourSteps.length - 1) finishTour();
+    else setTourStep(tourStep + 1);
+  };
+
   const focusedField = focusedFieldId
     ? g.fields.find((f) => f.id === focusedFieldId) ?? null
     : null;
-  const showInspector = Boolean(focusedField && activeView !== 'diff' && drawer !== 'region');
+  const focusedIdx = focusedField ? g.fields.findIndex((f) => f.id === focusedField.id) : -1;
+  const showInspector = Boolean(focusedField && drawer !== 'region');
+
+  const activeDrawerField = g.fields.find((f) => f.id === drawerFieldId) ?? g.fields[0];
+  const filteredDrawerFields = useMemo(() => {
+    const q = drawerFieldQuery.trim().toLowerCase();
+    if (!q) return g.fields;
+    return g.fields.filter((f) => f.name.toLowerCase().includes(q));
+  }, [g.fields, drawerFieldQuery]);
+  const pickerFields = useMemo(() => {
+    const q = fieldPickerQuery.trim().toLowerCase();
+    if (!q) return g.fields;
+    return g.fields.filter((f) => f.name.toLowerCase().includes(q));
+  }, [g.fields, fieldPickerQuery]);
+
+  const patchField = (fieldId: string, patch: Partial<Garden['fields'][number]>) => {
+    commitGarden({
+      fields: g.fields.map((f) => (f.id === fieldId ? { ...f, ...patch } : f)),
+    });
+  };
+  const patchFieldPolicy = (fieldId: string, patch: Partial<Policy>) => {
+    commitGarden({
+      fields: g.fields.map((f) => {
+        if (f.id !== fieldId) return f;
+        const base = policyFor(g, f);
+        return { ...f, policy: { ...base, ...patch } };
+      }),
+    });
+  };
 
   return (
     <div className="pfwt">
@@ -638,10 +831,106 @@ export function Planner(props: PlannerProps) {
         defaultExpanded={autoOpenHarvest}
       />
 
-      {/* 中 · 我的农田（唯一画布 + 右侧情境手账栏） */}
+      {/* 中 · 我的农田（唯一画布 + 单行顶栏 + 单页签手账栏） */}
       <section className="pfwt-stage-card" aria-label="我的农田">
         <header className="pfwt-stage-head">
           <div className="pfwt-stage-left">
+            {g.fields.length > 1 && (
+              <div className="pfwt-field-combo" role="group" aria-label="切换农田">
+                <div className="pfwt-picker-wrap">
+                  <button
+                    type="button"
+                    className={`pfwt-picker-trigger${focusedField ? ' is-active' : ''}`}
+                    aria-expanded={fieldPickerOpen}
+                    onClick={() => {
+                      setFieldPickerOpen((v) => !v);
+                      setMoreMenuOpen(false);
+                    }}
+                  >
+                    <span>{focusedField ? focusedField.name : '全园总览'}</span>
+                    <ChevronDown size={14} />
+                  </button>
+                  {fieldPickerOpen && (
+                    <>
+                      <div className="pfwt-picker-backdrop" onClick={() => setFieldPickerOpen(false)} />
+                      <div className="pfwt-picker-pop" role="listbox" aria-label="选择单块农田">
+                        {g.fields.length > 5 && (
+                          <label className="pfwt-picker-search">
+                            <Search size={13} />
+                            <input
+                              type="search"
+                              value={fieldPickerQuery}
+                              onChange={(e) => setFieldPickerQuery(e.target.value)}
+                              placeholder="搜索田名…"
+                            />
+                          </label>
+                        )}
+                        <div className="pfwt-picker-list">
+                          <button
+                            type="button"
+                            className={`pfwt-picker-item${focusedFieldId === null ? ' is-active' : ''}`}
+                            onClick={() => {
+                              selectField(null);
+                              setFieldPickerOpen(false);
+                            }}
+                          >
+                            <strong>全园总览</strong>
+                            <small>共 {g.fields.length} 块</small>
+                          </button>
+                          {pickerFields.map((f) => {
+                            const isDone = doneFields.has(f.id);
+                            const isCur = focusedFieldId === f.id;
+                            const blk = fieldBlocks.find((b) => b.fieldId === f.id);
+                            return (
+                              <button
+                                key={f.id}
+                                type="button"
+                                className={`pfwt-picker-item${isCur ? ' is-active' : ''}`}
+                                onClick={() => {
+                                  selectField(f.id);
+                                  setFieldPickerOpen(false);
+                                }}
+                              >
+                                <strong>{f.name}</strong>
+                                <small>
+                                  {blk?.species[0] ? `${blk.species[0]} · ` : ''}{f.w}×{f.h}
+                                </small>
+                                {isDone && <Check size={13} className="pfwt-picker-check" />}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+                <div className="pfwt-nav-arrows">
+                  <button
+                    type="button"
+                    aria-label="上一块农田"
+                    title="上一块农田"
+                    onClick={() => {
+                      const idx = focusedIdx >= 0 ? (focusedIdx - 1 + g.fields.length) % g.fields.length : g.fields.length - 1;
+                      selectField(g.fields[idx]?.id ?? null);
+                    }}
+                  >
+                    <ArrowLeft size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="下一块农田"
+                    title="下一块农田"
+                    onClick={() => {
+                      const idx = focusedIdx >= 0 ? (focusedIdx + 1) % g.fields.length : 0;
+                      selectField(g.fields[idx]?.id ?? null);
+                    }}
+                  >
+                    <ArrowRight size={13} />
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="pfwt-seg" role="group" aria-label="视图切换">
               {VIEWS.map(([v, label]) => (
                 <button
@@ -655,35 +944,15 @@ export function Planner(props: PlannerProps) {
                 </button>
               ))}
             </div>
-            {!showInspector && (
-              <button
-                type="button"
-                className={`pfwt-pill-toggle${showBorders ? ' is-on' : ''}`}
-                aria-pressed={showBorders}
-                onClick={() => setShowBorders((v) => !v)}
-                title="默认关闭保持清爽，开启后显示杂交配对框"
-              >
-                配对线
-              </button>
-            )}
             {activeView === 'diff' && (
               <label className="pfwt-only-check">
                 <input type="checkbox" checked={only} onChange={(e) => setOnly(e.target.checked)} />
-                仅看改动
+                仅改动
               </label>
             )}
           </div>
 
           <div className="pfwt-stage-actions">
-            <button
-              type="button"
-              className="pfwt-btn-stone"
-              disabled={busy}
-              onClick={() => setFormationOpen(true)}
-            >
-              <LayoutGrid size={14} />
-              阵型：{activeFormationCard.shortName}
-            </button>
             <button
               type="button"
               className="primary pfwt-btn-primary"
@@ -693,61 +962,140 @@ export function Planner(props: PlannerProps) {
               <Sparkles size={14} />
               {busy ? '规划中…' : '今日微调'}
             </button>
-            <button
-              type="button"
-              className="pfwt-btn-stone"
-              disabled={busy}
-              onClick={() => handleGenerate('initial')}
-            >
-              <RefreshCw size={14} className={busy ? 'pf-spin' : undefined} />
-              全园重排
-            </button>
-            <button
-              type="button"
-              className="pfwt-btn-stone"
-              aria-expanded={drawer === 'settings'}
-              onClick={() => setDrawer(drawer === 'settings' ? null : 'settings')}
-            >
-              <SlidersHorizontal size={14} />
-              地块与规则
-            </button>
+
+            <div className="pfwt-more-wrap">
+              <button
+                type="button"
+                className={`pfwt-btn-stone${moreMenuOpen ? ' is-open' : ''}`}
+                aria-expanded={moreMenuOpen}
+                onClick={() => {
+                  setMoreMenuOpen((v) => !v);
+                  setFieldPickerOpen(false);
+                }}
+              >
+                <span>更多</span>
+                <ChevronDown size={14} />
+              </button>
+              {moreMenuOpen && (
+                <>
+                  <div className="pfwt-picker-backdrop" onClick={() => setMoreMenuOpen(false)} />
+                  <div className="pfwt-more-menu" role="menu" aria-label="更多农田操作">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pfwt-more-item"
+                      disabled={busy}
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        handleGenerate('initial');
+                      }}
+                    >
+                      <RefreshCw size={14} className={busy ? 'pf-spin' : undefined} />
+                      <span>全园重排</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pfwt-more-item"
+                      disabled={busy}
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setFormationOpen(true);
+                      }}
+                    >
+                      <LayoutGrid size={14} />
+                      <span>切换阵型（{activeFormationCard.shortName}）</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pfwt-more-item"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setDrawer(drawer === 'settings' ? null : 'settings');
+                      }}
+                    >
+                      <SlidersHorizontal size={14} />
+                      <span>地块与规则</span>
+                    </button>
+                    <div className="pfwt-more-sep" />
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={editToolsOpen}
+                      className="pfwt-more-item"
+                      onClick={() => {
+                        const next = !editToolsOpen;
+                        setMoreMenuOpen(false);
+                        setEditToolsOpen(next);
+                        if (next) {
+                          if (focusedFieldId !== null) selectField(null);
+                          if (activeView !== 'actual') {
+                            setView('actual');
+                            patchViewPrefs(getStorage(), { view: 'actual' });
+                          }
+                        }
+                      }}
+                    >
+                      <Pencil size={14} />
+                      <span>手动编辑花田</span>
+                      {editToolsOpen && <Check size={14} className="pfwt-more-check" />}
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={showBorders}
+                      className="pfwt-more-item"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setShowBorders((v) => !v);
+                      }}
+                    >
+                      <span className="pfwt-more-dot" aria-hidden="true" />
+                      <span>显示配对线</span>
+                      {showBorders && <Check size={14} className="pfwt-more-check" />}
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
           </div>
         </header>
 
-        {g.fields.length > 1 && (
-          <div className="pfwt-field-strip" role="group" aria-label="快捷查看单块农田">
-            <button
-              type="button"
-              className={focusedFieldId === null ? 'is-active' : undefined}
-              onClick={() => setFocusedFieldId(null)}
-            >
-              全园总览
-            </button>
-            {g.fields.map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                className={focusedFieldId === f.id ? 'is-active' : undefined}
-                onClick={() => setFocusedFieldId(f.id)}
-                title={`查看 ${f.name}（${f.w}×${f.h}）花朵/文字/判定热力图`}
-              >
-                {f.name}
-              </button>
-            ))}
-          </div>
-        )}
-
         <div className="pfwt-work">
-          <div className="pfwt-map-col">
+          <div className="pfwt-map-col" data-tour="map-stage">
             {showInspector && focusedField ? (
               <FieldInspector
                 garden={g}
                 field={focusedField}
                 layout={detailLayout}
+                view={activeView}
+                actualLayout={g.layout}
+                mode={inspectorMode}
+                onModeChange={changeInspectorMode}
                 showBack={g.fields.length > 1}
-                onBack={() => setFocusedFieldId(null)}
+                onBack={() => selectField(null)}
                 selectedPos={pos}
                 onSelectCell={setPos}
+                done={plan?.phase === 'initial' ? doneFields.has(focusedField.id) : undefined}
+                onToggleDone={plan?.phase === 'initial' ? () => toggleDoneField(focusedField.id) : undefined}
+                fieldPositionLabel={g.fields.length > 1 ? `${focusedIdx + 1}/${g.fields.length}` : undefined}
+                onPrevField={
+                  g.fields.length > 1 && g.fields.length <= 6
+                    ? () => {
+                        const idx = (focusedIdx - 1 + g.fields.length) % g.fields.length;
+                        selectField(g.fields[idx]?.id ?? null);
+                      }
+                    : undefined
+                }
+                onNextField={
+                  g.fields.length > 1 && g.fields.length <= 6
+                    ? () => {
+                        const idx = (focusedIdx + 1) % g.fields.length;
+                        selectField(g.fields[idx]?.id ?? null);
+                      }
+                    : undefined
+                }
               />
             ) : (
               <FieldEditor
@@ -760,34 +1108,150 @@ export function Planner(props: PlannerProps) {
                 categories={boardCategories}
                 regionOpen={drawer === 'region'}
                 onRegionClose={() => setDrawer(null)}
+                onFocusField={(fid) => selectField(fid)}
+                editToolsOpen={editToolsOpen}
+                onCloseEditTools={() => setEditToolsOpen(false)}
+                onCameraInteract={() => {
+                  if (tourStep === 1) setTourPanTried(true);
+                }}
               />
+            )}
+
+            {pos && hasPendingPlan && sideTab === 'adjust' && (
+              <div className="pfwt-cell-float" role="status" aria-live="polite">
+                {selectedPlant ? (
+                  <>
+                    <Bloom id={selectedPlant.id} size={26} />
+                    <div className="pfwt-cf-body">
+                      <strong>
+                        {selectedPlant.id}
+                        <em>{stages[selectedPlant.stage]}</em>
+                        <small>{localCoordLabel(g, pos)}</small>
+                      </strong>
+                      <span>{selectedFlowerStatus}</span>
+                    </div>
+                  </>
+                ) : selectedSpawnInfo && selectedSpawnInfo.predictions.length > 0 ? (
+                  <>
+                    <div className="pfwt-cf-body">
+                      <strong>
+                        可出苗空位
+                        <small>{localCoordLabel(g, pos)}</small>
+                      </strong>
+                      <div className="pfwt-cf-preds">
+                        {selectedSpawnInfo.predictions.slice(0, 4).map((pr, idx) => (
+                          <span key={`${pr.child}-${idx}`} className="pfwt-cf-chip">
+                            <Bloom id={pr.child} size={15} />
+                            {pr.child}
+                            {pr.pending && <em>待开</em>}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <div className="pfwt-cf-body">
+                    <strong>
+                      空地
+                      <small>{localCoordLabel(g, pos)}</small>
+                    </strong>
+                    <span>{cellSteps.length > 0 ? localStepText(g, cellSteps[0]!) : '当前无植物'}</span>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  className="pfwt-mini-x"
+                  aria-label="关闭选中提示"
+                  onClick={() => setPos('')}
+                >
+                  <X size={12} />
+                </button>
+              </div>
             )}
           </div>
 
-          <aside className="pfwt-side" aria-label="农田手账">
-            {plan && steps.length > 0 && (
-              <div className="pfwt-side-switch" role="tablist" aria-label="侧栏切换">
+          <aside className="pfwt-side" aria-label="农田手账" data-tour="side-panel">
+            <div className="pfwt-side-switch" role="tablist" aria-label="侧栏切换">
+              {plan && steps.length > 0 && (
                 <button
                   type="button"
                   role="tab"
                   aria-selected={sideTab === 'adjust'}
-                  onClick={() => setSideTab('adjust')}
+                  onClick={() => changeSideTab('adjust')}
                 >
-                  待办调整（{steps.length}）
+                  待办 ({steps.length})
                 </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={sideTab === 'overview'}
-                  onClick={() => setSideTab('overview')}
-                >
-                  进度与目标
-                </button>
-              </div>
-            )}
+              )}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sideTab === 'overview' || (sideTab === 'adjust' && !(plan && steps.length > 0))}
+                onClick={() => changeSideTab('overview')}
+              >
+                进度
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sideTab === 'targets'}
+                onClick={() => changeSideTab('targets')}
+              >
+                目标
+              </button>
+            </div>
 
             <div className="pfwt-side-scroll">
-              {plan && steps.length > 0 && sideTab === 'adjust' ? (
+              {sideTab === 'targets' ? (
+                <section className="pfwt-box">
+                  <div className="pfwt-box-head">
+                    <h2>
+                      <Target size={15} />
+                      重点培育目标
+                    </h2>
+                    <button
+                      type="button"
+                      className="pfwt-link-sm"
+                      onClick={() => {
+                        setDrawerTab('rules');
+                        setDrawer('settings');
+                      }}
+                    >
+                      目标 {goalGroups} 组
+                    </button>
+                  </div>
+                  {topTasks.length > 0 ? (
+                    <ul className="pfwt-side-tasks">
+                      {topTasks.map((t) => {
+                        const goal = Math.max(1, t.goal ?? goalGroups);
+                        const pct = Math.min(100, Math.round((t.current / goal) * 100));
+                        const missing = t.missingParents ?? [];
+                        return (
+                          <li key={t.id}>
+                            <Bloom id={t.child} size={26} />
+                            <div className="pfwt-task-body">
+                              <div className="pfwt-task-line">
+                                <strong>{t.child}</strong>
+                                <span>{t.self ? `${t.a} ×2` : `${t.a} × ${t.b}`}</span>
+                              </div>
+                              <div className="pfwt-task-meta">
+                                <div className="pfwt-mini-track">
+                                  <i style={{ width: `${pct}%` }} />
+                                </div>
+                                <small>{t.current}/{goal} 组</small>
+                                {missing.length > 0 && (
+                                  <em className="pfwt-miss-pill">缺：{missing.join('、')}</em>
+                                )}
+                              </div>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  ) : (
+                    <p className="pfwt-empty">暂无待培育目标，录入收获后会自动推荐。</p>
+                  )}
+                </section>
+              ) : plan && steps.length > 0 && sideTab === 'adjust' ? (
                 <>
                   <section className="pfwt-box">
                     <div className="pfwt-box-head">
@@ -796,6 +1260,8 @@ export function Planner(props: PlannerProps) {
                         <span className="pfwt-tag-muted">{planFormationCard.shortName}</span>
                       )}
                     </div>
+                    {plan.warnings.filter(w => w.includes('暂留背包')).map(w =>
+                      <p key={w} className="pfwt-shelf-note">{w}</p>)}
                     {plans.length > 1 && (
                       <div className="pfwt-plan-tabs" role="group" aria-label="方案切换">
                         {plans.map((p, i) => (
@@ -887,9 +1353,10 @@ export function Planner(props: PlannerProps) {
                                 type="button"
                                 className="pfwt-block-main"
                                 onClick={() => {
-                                  setFocusedFieldId(blk.fieldId);
+                                  selectField(blk.fieldId);
                                   setPos(blk.focusKey);
                                   setView('plan');
+                                  patchViewPrefs(getStorage(), { view: 'plan' });
                                 }}
                               >
                                 <div className="pfwt-block-title">
@@ -934,7 +1401,7 @@ export function Planner(props: PlannerProps) {
                         </h2>
                         <span className="pfwt-tag-amber">{terminalTotal} 株</span>
                       </div>
-                      <p className="pfwt-shelf-note">已达杂交终点，未占用繁育位，剩余花株可摆景观区或留背包。</p>
+                      <p className="pfwt-shelf-note">终点花仍有生产价值，金花花苞优先安排安全育苗位。</p>
                       <ul className="pfwt-shelf-list">
                         {terminalShelf.map((item) => {
                           const q = quality(item.id);
@@ -973,7 +1440,7 @@ export function Planner(props: PlannerProps) {
                             <b>{prodSummary.productionAddedCount} 株</b>
                           </div>
                           <div>
-                            <span>剩余安全位</span>
+                            <span>现有库存可安全补种</span>
                             <b>{prodSummary.safeEmptyRemaining} 格</b>
                           </div>
                         </div>
@@ -1083,7 +1550,19 @@ export function Planner(props: PlannerProps) {
                           )}
                         </div>
                       </div>
-                      {selectedPlant && <p className="pfwt-detail-note">{selectedFlowerStatus}</p>}
+                      {selectedPlant ? (
+                        <p className="pfwt-detail-note">{selectedFlowerStatus}</p>
+                      ) : selectedSpawnInfo && selectedSpawnInfo.predictions.length > 0 ? (
+                        <div className="pfwt-cf-preds">
+                          {selectedSpawnInfo.predictions.slice(0, 6).map((pr, idx) => (
+                            <span key={`${pr.child}-${idx}`} className="pfwt-cf-chip">
+                              <Bloom id={pr.child} size={15} />
+                              {pr.child}
+                              {pr.pending && <em>待开</em>}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
                       {posGroupEntries.length > 0 && (
                         <ul className="pfwt-group-list">
                           {posGroupEntries.slice(0, 4).map(({ group: gp, index, pending }) => {
@@ -1140,52 +1619,11 @@ export function Planner(props: PlannerProps) {
                         <b>{albumStats.blueOn}/{albumStats.blueAll}</b>
                       </div>
                     </div>
-                    <div className="pfwt-farm-brief">
-                      杂交 <b>{actualReport.groups.length}</b> 组 · 待开{' '}
-                      <b>{actualReport.pending.length}</b> 组 · 在田{' '}
-                      <b>{Object.keys(g.layout).length}</b> 株
-                    </div>
-                  </section>
-
-                  <section className="pfwt-box">
-                    <div className="pfwt-box-head">
-                      <h2>
-                        <Target size={15} />
-                        重点培育目标
-                      </h2>
-                      <span className="pfwt-tag-muted">目标 {goalGroups} 组</span>
-                    </div>
-                    {topTasks.length > 0 ? (
-                      <ul className="pfwt-side-tasks">
-                        {topTasks.map((t) => {
-                          const goal = Math.max(1, t.goal ?? goalGroups);
-                          const pct = Math.min(100, Math.round((t.current / goal) * 100));
-                          const missing = t.missingParents ?? [];
-                          return (
-                            <li key={t.id}>
-                              <Bloom id={t.child} size={26} />
-                              <div className="pfwt-task-body">
-                                <div className="pfwt-task-line">
-                                  <strong>{t.child}</strong>
-                                  <span>{t.self ? `${t.a} ×2` : `${t.a} × ${t.b}`}</span>
-                                </div>
-                                <div className="pfwt-task-meta">
-                                  <div className="pfwt-mini-track">
-                                    <i style={{ width: `${pct}%` }} />
-                                  </div>
-                                  <small>{t.current}/{goal} 组</small>
-                                  {missing.length > 0 && (
-                                    <em className="pfwt-miss-pill">缺：{missing.join('、')}</em>
-                                  )}
-                                </div>
-                              </div>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    ) : (
-                      <p className="pfwt-empty">暂无待培育目标，录入收获后会自动推荐。</p>
-                    )}
+                    <p className="pfwt-farm-subline">
+                      在田 <b>{Object.keys(g.layout).length}</b> 株 · 杂交{' '}
+                      <b>{actualReport.groups.length}</b> 组 · 待开{' '}
+                      <b>{actualReport.pending.length}</b> 组
+                    </p>
                   </section>
 
                   {terminalShelf.length > 0 && (
@@ -1243,7 +1681,7 @@ export function Planner(props: PlannerProps) {
         </div>
       </section>
 
-      {/* 地块与规则抽屉 */}
+      {/* 地块与规则抽屉（3 页签清爽重构） */}
       {drawer === 'settings' && (
         <div className="pfwt-drawer-backdrop" onClick={() => setDrawer(null)}>
           <aside
@@ -1264,151 +1702,354 @@ export function Planner(props: PlannerProps) {
                 <X size={18} strokeWidth={2.6} />
               </button>
             </header>
-            <div className="pfwt-drawer-body">
-              <section className="pfwt-dsec">
-                <h3>摆放阵型</h3>
-                <div className="pfwt-drow">
-                  <div>
-                    <strong>{activeFormationCard.name}</strong>
-                    <span>{activeFormationCard.tagline}</span>
-                  </div>
-                  <button
-                    type="button"
-                    className="pfwt-btn-stone"
-                    onClick={() => {
-                      setDrawer(null);
-                      setFormationOpen(true);
-                    }}
-                  >
-                    切换阵型
-                  </button>
-                </div>
-              </section>
 
-              <section className="pfwt-dsec">
-                <h3>繁育偏好</h3>
-                <label className="pfwt-field">
-                  <span>模式</span>
-                  <select value={g.mode} onChange={(e) => commitGarden({ mode: e.target.value as Mode })}>
-                    {!MODES.includes(g.mode) && (
-                      <option value={g.mode} disabled>{modes[g.mode]}</option>
+            <div className="pfwt-dtabs" role="tablist" aria-label="设置分类">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={drawerTab === 'fields'}
+                onClick={() => setDrawerTab('fields')}
+              >
+                地块管理（{g.fields.length}）
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={drawerTab === 'rules'}
+                onClick={() => setDrawerTab('rules')}
+              >
+                繁育规则
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={drawerTab === 'diag'}
+                onClick={() => setDrawerTab('diag')}
+              >
+                农田体检
+              </button>
+            </div>
+
+            <div className="pfwt-drawer-body">
+              {drawerTab === 'fields' && (
+                <>
+                  <section className="pfwt-dsec">
+                    <div className="pfwt-drow">
+                      <h3>选择地块</h3>
+                      <button
+                        type="button"
+                        className="pfwt-btn-stone"
+                        onClick={() => setDrawer('region')}
+                      >
+                        增删/扩建地块
+                      </button>
+                    </div>
+                    {g.fields.length > 5 && (
+                      <label className="pfwt-picker-search">
+                        <Search size={13} />
+                        <input
+                          type="search"
+                          value={drawerFieldQuery}
+                          onChange={(e) => setDrawerFieldQuery(e.target.value)}
+                          placeholder="搜索田名…"
+                        />
+                      </label>
                     )}
-                    {MODES.map((m) => (
-                      <option key={m} value={m}>{modes[m]}</option>
-                    ))}
-                  </select>
-                </label>
-                {g.mode === 'balanced' && (
-                  <label className="pfwt-field">
-                    <span>每种目标组数：{goalGroups} 组</span>
-                    <input
-                      type="range"
-                      min={1}
-                      max={30}
-                      step={1}
-                      value={goalGroups}
-                      onChange={(e) => commitGarden({ goalGroups: Number(e.target.value) })}
-                    />
-                  </label>
-                )}
-                {g.mode === 'target' && (
-                  <label className="pfwt-field">
-                    <span>目标花名</span>
-                    <select
-                      value={targetFlower ? g.target : ''}
-                      onChange={(e) => commitGarden({ target: e.target.value })}
-                    >
-                      {!targetFlower && <option value="">请选择</option>}
-                      {flowers.map((f) => (
-                        <option key={f.id} value={f.id}>{f.id}</option>
-                      ))}
-                    </select>
-                  </label>
-                )}
-                {g.mode === 'multi' && (
-                  <details className="pfwt-targets">
-                    <summary>多选目标（已选 {chosenTargets.length} 种）</summary>
-                    <div className="pfwt-target-grid">
-                      {flowers.map((f) => (
-                        <label key={f.id} className="pfwt-check">
+                    <ul className="pfwt-dfield-list">
+                      {filteredDrawerFields.map((f) => {
+                        const selected = activeDrawerField?.id === f.id;
+                        return (
+                          <li key={f.id} className={selected ? 'is-selected' : undefined}>
+                            <button
+                              type="button"
+                              className="pfwt-dfield-main"
+                              onClick={() => setDrawerFieldId(f.id)}
+                            >
+                              <strong>{f.name}</strong>
+                              <small>{f.w}×{f.h}</small>
+                            </button>
+                            <button
+                              type="button"
+                              className={`pfwt-dfield-lock${f.locked ? ' is-locked' : ''}`}
+                              aria-label={f.locked ? `解锁 ${f.name}` : `锁定 ${f.name}`}
+                              title={f.locked ? '已锁定，规划不会动此田' : '点击锁定整块田'}
+                              onClick={() => patchField(f.id, { locked: !f.locked })}
+                            >
+                              {f.locked ? <Lock size={13} /> : <LockOpen size={13} />}
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </section>
+
+                  {activeDrawerField && (() => {
+                    const pol = policyFor(g, activeDrawerField);
+                    const isSpecific = pol.allowed.length > 0;
+                    const restrictMode: 'auto' | 'single' | 'only' = isSpecific
+                      ? 'only'
+                      : activeDrawerField.policy?.mix === false
+                        ? 'single'
+                        : 'auto';
+                    return (
+                      <section className="pfwt-dsec">
+                        <h3>当前地块 · {activeDrawerField.name}</h3>
+                        <label className="pfwt-field">
+                          <span>名称</span>
                           <input
-                            type="checkbox"
-                            checked={(g.targets ?? []).includes(f.id)}
-                            onChange={() => toggleTarget(f.id)}
+                            key={activeDrawerField.id}
+                            type="text"
+                            defaultValue={activeDrawerField.name}
+                            onBlur={(e) => {
+                              const nextName = e.target.value.trim();
+                              if (nextName && nextName !== activeDrawerField.name) {
+                                patchField(activeDrawerField.id, { name: nextName });
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') e.currentTarget.blur();
+                            }}
                           />
-                          <span>{f.id}</span>
                         </label>
+
+                        <div className="pfwt-field">
+                          <span>用途</span>
+                          <div className="pfwt-dchips">
+                            {(
+                              [
+                                ['breed', '正常繁育'],
+                                ['nursery', '育苗养花苞'],
+                                ['reserve', '备用存放'],
+                              ] as const
+                            ).map(([roleVal, roleLabel]) => (
+                              <button
+                                key={roleVal}
+                                type="button"
+                                className={pol.role === roleVal ? 'is-on' : undefined}
+                                onClick={() => patchFieldPolicy(activeDrawerField.id, { role: roleVal })}
+                              >
+                                {roleLabel}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="pfwt-field">
+                          <span>种植限制</span>
+                          <div className="pfwt-dchips">
+                            <button
+                              type="button"
+                              className={restrictMode === 'auto' ? 'is-on' : undefined}
+                              onClick={() => patchFieldPolicy(activeDrawerField.id, { mix: true, allowed: [] })}
+                            >
+                              自动（可分区混种）
+                            </button>
+                            <button
+                              type="button"
+                              className={restrictMode === 'single' ? 'is-on' : undefined}
+                              onClick={() => patchFieldPolicy(activeDrawerField.id, { mix: false, allowed: [] })}
+                            >
+                              单品种专用
+                            </button>
+                            <button
+                              type="button"
+                              className={restrictMode === 'only' ? 'is-on' : undefined}
+                              onClick={() =>
+                                patchFieldPolicy(activeDrawerField.id, {
+                                  mix: false,
+                                  allowed: pol.allowed.length > 0 ? pol.allowed : [SPECIES_LIST[0]!],
+                                })
+                              }
+                            >
+                              只种指定品种
+                            </button>
+                          </div>
+                          {restrictMode === 'only' && (
+                            <div className="pfwt-dchips pfwt-species-wrap">
+                              {SPECIES_LIST.map((sp) => {
+                                const on = pol.allowed.includes(sp);
+                                return (
+                                  <button
+                                    key={sp}
+                                    type="button"
+                                    className={on ? 'is-on' : undefined}
+                                    onClick={() => {
+                                      const next = on
+                                        ? pol.allowed.filter((x) => x !== sp)
+                                        : [...pol.allowed, sp];
+                                      patchFieldPolicy(activeDrawerField.id, { allowed: next });
+                                    }}
+                                  >
+                                    {sp}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="pfwt-field">
+                          <span>外围边界</span>
+                          <div className="pfwt-dchips">
+                            {(
+                              [
+                                ['closed', '封闭边界'],
+                                ['open_grass', '开放草地（边缘出苗）'],
+                              ] as const
+                            ).map(([bv, bl]) => (
+                              <button
+                                key={bv}
+                                type="button"
+                                className={(activeDrawerField.boundary ?? 'closed') === bv ? 'is-on' : undefined}
+                                onClick={() => patchField(activeDrawerField.id, { boundary: bv as BoundaryMode })}
+                              >
+                                {bl}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <details className="pfwt-targets">
+                          <summary>更多单田参数（高级）</summary>
+                          <div className="pfwt-adv-body">
+                            <label className="pfwt-field">
+                              <span>单田阵型模板</span>
+                              <select
+                                value={pol.template}
+                                onChange={(e) => patchFieldPolicy(activeDrawerField.id, { template: e.target.value as Template })}
+                              >
+                                {ADVANCED_TEMPLATES.map((opt) => (
+                                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                ))}
+                              </select>
+                            </label>
+                            <label className="pfwt-check">
+                              <input
+                                type="checkbox"
+                                checked={pol.purposeLocked}
+                                onChange={(e) => patchFieldPolicy(activeDrawerField.id, { purposeLocked: e.target.checked })}
+                              />
+                              <span>锁定当前用途不被覆盖</span>
+                            </label>
+                            <label className="pfwt-check">
+                              <input
+                                type="checkbox"
+                                checked={pol.gap === 1}
+                                onChange={(e) => patchFieldPolicy(activeDrawerField.id, { gap: e.target.checked ? 1 : 0 })}
+                              />
+                              <span>末列留 1 列隔离空地</span>
+                            </label>
+                          </div>
+                        </details>
+                      </section>
+                    );
+                  })()}
+                </>
+              )}
+
+              {drawerTab === 'rules' && (
+                <section className="pfwt-dsec">
+                  <h3>培育方向</h3>
+                  <div className="pfwt-mode-cards">
+                    {PRIMARY_MODES.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        className={`pfwt-mode-card${g.mode === m.id ? ' is-on' : ''}`}
+                        onClick={() => commitGarden({ mode: m.id })}
+                      >
+                        <strong>{m.title}</strong>
+                        <span>{m.desc}</span>
+                      </button>
+                    ))}
+                  </div>
+
+                  <details className="pfwt-targets" open={EXTRA_MODES.includes(g.mode)}>
+                    <summary>更多培育方向</summary>
+                    <div className="pfwt-dchips pfwt-species-wrap">
+                      {EXTRA_MODES.map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          className={g.mode === m ? 'is-on' : undefined}
+                          onClick={() => commitGarden({ mode: m })}
+                        >
+                          {modes[m]}
+                        </button>
                       ))}
                     </div>
                   </details>
-                )}
-                <div className="pfwt-field">
-                  <span>每日微调步数上限</span>
-                  <div className="pfwt-budget-row">
-                    <input
-                      type="number"
-                      min={0}
-                      step={1}
-                      aria-label="每日微调步数上限"
-                      value={g.budget === null ? '' : budgetText}
-                      disabled={g.budget === null}
-                      onChange={(e) => setBudgetText(e.target.value)}
-                      onBlur={commitBudget}
-                    />
+
+                  {g.mode === 'balanced' && (
+                    <label className="pfwt-field">
+                      <span>每种未完成花争取组数：{goalGroups} 组</span>
+                      <input
+                        type="range"
+                        min={1}
+                        max={30}
+                        step={1}
+                        value={goalGroups}
+                        onChange={(e) => commitGarden({ goalGroups: Number(e.target.value) })}
+                      />
+                    </label>
+                  )}
+                  {g.mode === 'target' && (
+                    <label className="pfwt-field">
+                      <span>目标花名</span>
+                      <select
+                        value={targetFlower ? g.target : ''}
+                        onChange={(e) => commitGarden({ target: e.target.value })}
+                      >
+                        {!targetFlower && <option value="">请选择</option>}
+                        {flowers.map((f) => (
+                          <option key={f.id} value={f.id}>{f.id}</option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  {g.mode === 'multi' && (
+                    <details className="pfwt-targets" open>
+                      <summary>多选目标（已选 {chosenTargets.length} 种）</summary>
+                      <div className="pfwt-target-grid">
+                        {flowers.map((f) => (
+                          <label key={f.id} className="pfwt-check">
+                            <input
+                              type="checkbox"
+                              checked={(g.targets ?? []).includes(f.id)}
+                              onChange={() => toggleTarget(f.id)}
+                            />
+                            <span>{f.id}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </details>
+                  )}
+
+                  <div className="pfwt-toggle-grid">
                     <label className="pfwt-check">
                       <input
                         type="checkbox"
-                        checked={g.budget === null}
-                        onChange={(e) => toggleUnlimited(e.target.checked)}
+                        checked={g.rules.community}
+                        onChange={(e) => commitRules({ community: e.target.checked })}
                       />
-                      不限
+                      使用社区配方
+                    </label>
+                    <label className="pfwt-check">
+                      <input
+                        type="checkbox"
+                        checked={budEligible}
+                        disabled={!plantEligible}
+                        onChange={(e) => commitRules({ budEligible: e.target.checked })}
+                      />
+                      花苞视作当前亲本
                     </label>
                   </div>
-                </div>
-                <div className="pfwt-toggle-grid">
-                  <label className="pfwt-check">
-                    <input
-                      type="checkbox"
-                      checked={g.rules.community}
-                      onChange={(e) => commitRules({ community: e.target.checked })}
-                    />
-                    使用社区配方
-                  </label>
-                  <label className="pfwt-check">
-                    <input
-                      type="checkbox"
-                      checked={budEligible}
-                      disabled={!plantEligible}
-                      onChange={(e) => commitRules({ budEligible: e.target.checked })}
-                    />
-                    花苞视作当前亲本
-                  </label>
-                </div>
-              </section>
+                </section>
+              )}
 
-              <section className="pfwt-dsec">
-                <h3>农田地块（{g.fields.length} 块）</h3>
-                <button
-                  type="button"
-                  className="pfwt-btn-stone"
-                  onClick={() => setDrawer('region')}
-                >
-                  增删或调整地块
-                </button>
-                <RegionSettings g={g} commit={commitGarden} />
-              </section>
-
-              <section className="pfwt-dsec">
-                <h3>农田体检</h3>
-                <button
-                  type="button"
-                  className="pfwt-btn-stone"
-                  onClick={() => setDiag((v) => !v)}
-                >
-                  <Search size={14} />
-                  {diag ? '收起结果' : '检查当前布局'}
-                </button>
-                {diag && (
+              {drawerTab === 'diag' && (
+                <section className="pfwt-dsec">
+                  <h3>当前农田体检</h3>
                   <Diagnostics
                     report={actualReport}
                     g={g}
@@ -1419,8 +2060,8 @@ export function Planner(props: PlannerProps) {
                       setDrawer(null);
                     }}
                   />
-                )}
-              </section>
+                </section>
+              )}
             </div>
           </aside>
         </div>
@@ -1434,6 +2075,15 @@ export function Planner(props: PlannerProps) {
           onChange={handleFormationChange}
           onApplyAndPlan={(next) => handleGenerate('initial', next)}
           onClose={() => setFormationOpen(false)}
+        />
+      )}
+
+      {tourStep !== null && (
+        <TourOverlay
+          steps={tourSteps}
+          stepIndex={tourStep}
+          onNext={advanceTour}
+          onSkip={finishTour}
         />
       )}
     </div>

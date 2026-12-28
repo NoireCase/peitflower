@@ -298,7 +298,7 @@ function sharedSpaceCandidates(
       if (!(spawnEither && (neighbors(ctx.g, k, paKey) || neighbors(ctx.g, k, pbKey)))) continue;
     }
     const tile = ctx.g.tiles[k];
-    if (tile === 'road' || tile === 'block' || tile === 'off') continue;
+    if (tile !== undefined) continue;
     if (!spaceCellAllows(ctx.g, field, p, codeOf(ctx, field), pt.x, pt.y, ctx.allowDefaultPartition && !hasExplicitSpeciesScope(field, p) && !hasHardPolicy(p))) continue;
     out.push({ key: k, same: fieldA && field.id === fieldA.id ? 0 : 1 });
   }
@@ -331,7 +331,7 @@ function layoutParentPositions(ctx: Ctx, allowPending: boolean): Map<string, str
       // 锁定花株仍可作为实际亲本。
     }
     const tile = ctx.g.tiles[key];
-    if (tile === 'road' || tile === 'block' || tile === 'off') continue;
+    if (tile !== undefined) continue;
     const p = policyOf(ctx, occ.field);
     if (!isBreedField(p)) continue;
     const stageOk = allowPending
@@ -431,6 +431,17 @@ function findPhysicalGroups(
       );
     }
   }
+  // 生花位同样占用品种分区。沿用当前组的预留，待成熟组不能单独再分一次隔离带。
+  const reserved = new Map<string, Group[]>();
+  const reserve = (field: Field, group: Group) => {
+    const previous = reserved.get(field.id) ?? [];
+    previous.push(group);
+    reserved.set(field.id, previous);
+  };
+  for (const group of currentGroupsInput ?? []) {
+    const field = ctx.fieldAt.get(group.space);
+    if (field) reserve(field, group);
+  }
 
   const fieldAcceptsGroupPolicy = (field: Field, sp: string, recipeId: string, candidate?: Group): boolean => {
     const p = policyOf(ctx, field);
@@ -438,8 +449,10 @@ function findPhysicalGroups(
     if (hasHardPolicy(p) && !policyAllowsItem(p, sp)) return false;
     if (!p.mix) {
       if (allowsPartitionedMix(field, p)) {
-        if (candidate) {
-          const check = validateFieldPartitionedMix(field, ctx.g.layout, [candidate]);
+        const planted = ctx.fieldLayoutSpecies.get(field.id);
+        if (candidate && ((planted?.size ?? 0) > 1 || !planted?.has(sp) || (fieldSpecies.get(field.id)?.size ?? 0) > 1 ||
+          [...(fieldSpecies.get(field.id) ?? [])].some((s) => s !== sp))) {
+          const check = validateFieldPartitionedMix(field, ctx.g.layout, [...(reserved.get(field.id) ?? []), candidate]);
           if (!check.ok) return false;
         }
       } else {
@@ -469,24 +482,6 @@ function findPhysicalGroups(
     const ob = ctx.occ.get(pbKey);
     if (!oa || !ob) return false;
     if (!occAdjacent(oa, ob)) return false;
-    if (oa.field.id !== ob.field.id) {
-      const pairCandidate: Group = { a: paKey, b: pbKey, space: '', child: task.child };
-      if (
-        !fieldAcceptsGroupPolicy(oa.field, task.species, task.recipeId, pairCandidate) ||
-        !fieldAcceptsGroupPolicy(ob.field, task.species, task.recipeId, pairCandidate)
-      ) {
-        return false;
-      }
-    } else {
-      // 同田内仍检查显式 maxTasks 上限；mix 违规由 inspectGarden analyzeCells 报出，不吞没既有物理组。
-      const p = policyOf(ctx, oa.field);
-      if (p.maxTasks !== null && p.maxTasks !== undefined) {
-        const rawMax = Number(p.maxTasks);
-        const max = Number.isFinite(rawMax) ? Math.max(0, Math.floor(rawMax)) : Number.POSITIVE_INFINITY;
-        const used = fieldRecipes.get(oa.field.id);
-        if ((!used || !used.has(task.recipeId)) && (used ? used.size : 0) >= max) return false;
-      }
-    }
     if (allowPending) {
       const aStageOk =
         currentParentStage(g.rules, oa.plant.stage) || pendingParentStage(g.rules, oa.plant.stage);
@@ -509,7 +504,12 @@ function findPhysicalGroups(
       fieldRecipes,
     });
     if (spaces.length === 0) return false;
-    const space = spaces[0];
+    const space = spaces.find((key) => {
+      const field = ctx.fieldAt.get(key);
+      const group = { a: paKey, b: pbKey, space: key, child: task.child };
+      return field && distinctFields(oa.field, ob.field, field).every((f) =>
+        fieldAcceptsGroupPolicy(f, task.species, task.recipeId, group));
+    });
     if (!space) return false;
     const fs = ctx.fieldAt.get(space);
     if (!fs) return false;
@@ -518,6 +518,7 @@ function findPhysicalGroups(
     usedParents.add(pbKey);
     usedSpaces.add(space);
     recordCtxPolicies(oa.field, ob.field, fs, task.species, task.recipeId);
+    reserve(fs, nextGrp);
     out.push(nextGrp);
     return true;
   };
@@ -527,7 +528,7 @@ function findPhysicalGroups(
       if (out.length >= limit) break;
       const pa = ctx.occ.get(grp.a);
       const pb = ctx.occ.get(grp.b);
-      if (!pa || !pb) continue;
+      if (!pa || !pb || g.tiles[grp.a] !== undefined || g.tiles[grp.b] !== undefined) continue;
       if (!currentParentStage(g.rules, pa.plant.stage) || !currentParentStage(g.rules, pb.plant.stage)) {
         continue;
       }
@@ -548,6 +549,9 @@ function findPhysicalGroups(
       if (usedParents.has(grp.a) || usedParents.has(grp.b)) continue;
       const resolved = resolveGroupContexts(g, grp);
       if (!resolved.ok) continue;
+      if (!distinctFields(pa.field, pb.field, field).every((f) =>
+        fieldAcceptsGroupPolicy(f, task.species, task.recipeId, grp))) continue;
+      reserve(field, grp);
       usedParents.add(grp.a);
       usedParents.add(grp.b);
       usedSpaces.add(grp.space);
@@ -872,6 +876,7 @@ function analyzeCells(
   groups: Group[],
   pending: Group[],
   sink: IssueSink,
+  confirmedOrigin?: Garden,
 ): Record<string, string> {
   const cells: Record<string, string> = {};
   const parentGroup = new Map<string, number>();
@@ -913,6 +918,8 @@ function analyzeCells(
           if (occ) sink.add(f.id, key, '非法占用', `${f.name} 的 ${key} 是${cat}却种有 ${occ.plant.id}`);
         } else if (occ) {
           const plant = occ.plant;
+          const old = confirmedOrigin?.layout[key];
+          const inheritDefault = ctx.allowDefaultPartition || (f.policy === undefined && old?.id === plant.id && old.stage === plant.stage);
           if (!breed) {
             cat = p.role === 'nursery' ? '育苗' : '备用';
             if (!policyAllowsItem(p, plant.id)) {
@@ -920,7 +927,7 @@ function analyzeCells(
             }
           } else if (parentGroup.has(key)) {
             cat = '亲本';
-            if (!plantCellAllowsWithOverflow(ctx.g, f, p, code, x, y, plant.id, ctx.allowDefaultPartition) && !locked) {
+            if (!plantCellAllowsWithOverflow(ctx.g, f, p, code, x, y, plant.id, inheritDefault) && !locked) {
               sink.add(f.id, key, '区域用途冲突', `${f.name} 的 ${key} 的 ${plant.id} 不符合模板或区域品类`);
             }
           } else if (pendingParent.has(key)) {
@@ -929,7 +936,7 @@ function analyzeCells(
             cat = '待成熟';
           } else {
             cat = '备用';
-            if (!plantCellAllowsWithOverflow(ctx.g, f, p, code, x, y, plant.id, ctx.allowDefaultPartition) && !locked) {
+            if (!plantCellAllowsWithOverflow(ctx.g, f, p, code, x, y, plant.id, inheritDefault) && !locked) {
               sink.add(f.id, key, '区域用途冲突', `${f.name} 的 ${key} 的 ${plant.id} 不符合模板或区域品类`);
             }
           }
@@ -960,12 +967,10 @@ function analyzeCells(
     }
     if (breed && spMap.size > 0) {
       const list = new Set(spMap.values());
-      if (!p.mix && list.size > 1) {
-        if (partCheck) {
-          if (!partCheck.ok) {
-            sink.add(f.id, partCheck.badCoord, '区域用途冲突', partCheck.message);
-          }
-        } else {
+      if (partCheck && !partCheck.ok) {
+        sink.add(f.id, partCheck.badCoord, '区域用途冲突', partCheck.message);
+      } else if (!p.mix && list.size > 1) {
+        if (!partCheck) {
           const first = spMap.values().next().value ?? '';
           let badKey = '';
           let badSp = '';
@@ -1053,7 +1058,9 @@ export function inspectGarden(g: Garden, plan?: Plan): Report {
   const pending = findPhysicalGroups(gEff, 'pending', groups, baseTasks);
   diagnoseGeometry(ctx, sink);
 
-  const cells = analyzeCells(ctx, groups, pending, sink);
+  const inherited = dynamicDefault && plan?.phase === 'daily' && confirmed?.length &&
+    confirmedMatchesCurrent(confirmed, findPhysicalGroups(gBase, 'current')) ? gBase : undefined;
+  const cells = analyzeCells(ctx, groups, pending, sink, inherited);
   const parentGroup = new Set<string>();
   const pendingParent = new Set<string>();
   for (const grp of groups) {
@@ -1069,9 +1076,6 @@ export function inspectGarden(g: Garden, plan?: Plan): Report {
   if (plan) {
     diagnoseSteps(ctx, plan, sink);
     diagnoseInventory(gBase, ctx, plan, sink);
-    if (plan.phase !== undefined && plan.phase !== 'initial' && gBase.budget !== null && moves > gBase.budget) {
-      sink.add(ctx.g.fields[0]?.id ?? '', '', '容量', `调整次数 ${moves} 超过预算 ${gBase.budget}`);
-    }
   }
 
   const album = new Set(g.album);

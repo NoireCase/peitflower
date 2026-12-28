@@ -5,7 +5,7 @@ import {
   changed,
   checkpoint,
   confirmPlan,
-  dailyRemainingBudget,
+  gardenKey,
   load,
   parseSave,
   parseText,
@@ -545,6 +545,7 @@ describe('checkpoint、restore 与 confirmPlan 历史', () => {
     base.plans = [firstPlan];
     base.selected = 0;
     engine.applyPlan.mockImplementation((garden: Garden) => copy(garden));
+    base.planKey = gardenKey(base.garden);
     const first = confirmPlan(base);
     expect(first.history.find((item) => item.date === today())?.moves).toBe(2);
 
@@ -558,6 +559,7 @@ describe('checkpoint、restore 与 confirmPlan 历史', () => {
     const secondInput = copy(refreshed);
     secondInput.plans = [secondPlan];
     secondInput.selected = 0;
+    secondInput.planKey = gardenKey(secondInput.garden);
     const second = confirmPlan(secondInput);
     expect(second.history.filter((item) => item.date === today())).toHaveLength(1);
     expect(second.history.find((item) => item.date === today())?.moves).toBe(3);
@@ -581,9 +583,9 @@ describe('checkpoint、restore 与 confirmPlan 历史', () => {
     expect(afterRestoreCheckpoint.history.find((item) => item.date === today())?.moves).toBe(3);
   });
 
-  it('每日调整预算累计 move+remove（add 不计入），超出剩余预算拒绝，初始方案不占预算', () => {
+  it('旧预算不再拦截方案，快照按实际移动累计，回收和新增不计入', () => {
     const base = makeSave();
-    base.garden.budget = 3;
+    base.garden.budget = 0;
     engine.applyPlan.mockImplementation((garden: Garden) => copy(garden));
     const firstPlan = makePlan(base.garden, '含回收的方案');
     firstPlan.steps = [
@@ -593,11 +595,10 @@ describe('checkpoint、restore 与 confirmPlan 历史', () => {
     ];
     base.plans = [firstPlan];
     base.selected = 0;
+    base.planKey = gardenKey(base.garden);
     const first = confirmPlan(base);
-    expect(first.history.find((h) => h.date === today())?.moves).toBe(2);
-    expect(dailyRemainingBudget(first)).toBe(1);
-
-    const tooMuch = makePlan(first.garden, '超出剩余预算');
+    expect(first.history.find((h) => h.date === today())?.moves).toBe(1);
+    const tooMuch = makePlan(first.garden, '继续调整');
     tooMuch.steps = [
       { kind: 'move', from: '1,1', to: '2,1', plant: { id: '红向日葵', stage: 'plant' }, reason: '移动' },
       { kind: 'remove', from: '1,2', plant: { id: '黄向日葵', stage: 'plant' }, reason: '回收' },
@@ -605,17 +606,18 @@ describe('checkpoint、restore 与 confirmPlan 历史', () => {
     const rejectedInput = copy(first);
     rejectedInput.plans = [tooMuch];
     rejectedInput.selected = 0;
-    expect(() => confirmPlan(rejectedInput)).toThrow(/剩余调整预算/);
-    expect(rejectedInput.history.find((h) => h.date === today())?.moves).toBe(2);
+    rejectedInput.planKey = gardenKey(first.garden);
+    const accepted = confirmPlan(rejectedInput);
+    expect(accepted.history.find((h) => h.date === today())?.moves).toBe(2);
 
-    const addOnly = makePlan(first.garden, '只用剩余预算补种');
+    const addOnly = makePlan(first.garden, '只补种');
     addOnly.steps = [{ kind: 'add', to: '3,2', plant: { id: '红向日葵', stage: 'plant' }, reason: '补种' }];
-    const addInput = copy(first);
+    const addInput = copy(accepted);
+    addInput.planKey = gardenKey(accepted.garden);
     addInput.plans = [addOnly];
     addInput.selected = 0;
     const afterAdd = confirmPlan(addInput);
     expect(afterAdd.history.find((h) => h.date === today())?.moves).toBe(2);
-    expect(dailyRemainingBudget(afterAdd)).toBe(1);
 
     const initial = makePlan(addInput.garden, '初始重排');
     initial.phase = 'initial';
@@ -626,9 +628,9 @@ describe('checkpoint、restore 与 confirmPlan 历史', () => {
     const initialInput = copy(afterAdd);
     initialInput.plans = [initial];
     initialInput.selected = 0;
+    initialInput.planKey = gardenKey(initialInput.garden);
     const afterInitial = confirmPlan(initialInput);
-    expect(afterInitial.history.find((h) => h.date === today())?.moves).toBe(2);
-    expect(dailyRemainingBudget(afterInitial)).toBe(1);
+    expect(afterInitial.history.find((h) => h.date === today())?.moves).toBe(4);
   });
 
   it('新增库存不污染已保存快照，恢复后同一事件不会重复收获', () => {
@@ -727,6 +729,7 @@ describe('checkpoint、restore 与 confirmPlan 历史', () => {
     inspection.currentGroups.mockReturnValue([]);
     engine.applyPlan.mockReturnValue(applied);
 
+    s.planKey = gardenKey(s.garden);
     const before = copy(s);
     const out = confirmPlan(s);
     expect(s).toEqual(before);
@@ -757,6 +760,7 @@ describe('checkpoint、restore 与 confirmPlan 历史', () => {
     const s = makeSave();
     s.plans = [makePlan(s.garden)];
     s.selected = 0;
+    s.planKey = gardenKey(s.garden);
     const before = copy(s);
     engine.applyPlan.mockImplementation(() => {
       throw new Error('方案不可执行');
@@ -782,6 +786,7 @@ describe('checkpoint、restore 与 confirmPlan 历史', () => {
     const applied = copy(s.garden);
     applied.budget = 1;
     engine.applyPlan.mockReturnValue(applied);
+    s.planKey = gardenKey(s.garden);
     const out = confirmPlan(s);
     expect(out.history).toHaveLength(2);
     expect(out.history.filter((entry) => entry.date === today())).toHaveLength(1);

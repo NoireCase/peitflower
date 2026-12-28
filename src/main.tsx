@@ -4,7 +4,6 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   AlertTriangle,
-  BookOpen,
   CalendarDays,
   CheckCircle2,
   Info,
@@ -14,21 +13,20 @@ import {
   Settings as SettingsIcon,
   Sprout,
 } from 'lucide-react';
-import { backupInitial, dailyRemainingBudget, gardenKey, load, save } from './store';
+import { backupInitial, gardenKey, load, save } from './store';
 import { today } from './data';
 import { Bloom } from './ui';
 import type { Page, Props } from './ui';
 import type { Garden, Phase, Plan, Save } from './model';
 import { Planner } from './Planner';
 import { Stock, Daily } from './Records';
-import { Album, Recipes, History, Settings } from './Library';
+import { History, Settings } from './Library';
 import { More } from './More';
 import { OnboardingWizard } from './OnboardingWizard';
 
 const NAV_ITEMS = [
   { page: 'home' as Page, label: '问田', icon: Sprout, matches: ['home', 'planner', 'daily'] as Page[] },
-  { page: 'stock' as Page, label: '背包', icon: Package, matches: ['stock'] as Page[] },
-  { page: 'album' as Page, label: '万象收藏', icon: BookOpen, matches: ['album', 'recipes'] as Page[] },
+  { page: 'stock' as Page, label: '背包与图鉴', icon: Package, matches: ['stock', 'album', 'recipes'] as Page[] },
   { page: 'settings' as Page, label: '设置', icon: SettingsIcon, matches: ['settings', 'history', 'more'] as Page[] },
 ];
 
@@ -47,14 +45,6 @@ function errorMessage(error: unknown, fallback = '操作失败'): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function withoutStalePlans(s: Save): Save {
-  if (s.plans.length === 0) return s;
-  if (s.planKey !== undefined && s.planKey === gardenKey(s.garden)) return s;
-  const next: Save = { ...s, plans: [], selected: 0, checked: [] };
-  delete next.planKey;
-  return next;
 }
 
 function isPlanList(value: unknown): value is Plan[] {
@@ -98,11 +88,11 @@ function renderPage(page: Page, props: Props, onOpenWizard: () => void) {
     case 'daily':
       return <Daily {...props} />;
     case 'stock':
-      return <Stock {...props} />;
+      return <Stock {...props} defaultTab="stock" />;
     case 'album':
-      return <Album {...props} />;
+      return <Stock {...props} defaultTab="stock" />;
     case 'recipes':
-      return <Recipes {...props} />;
+      return <Stock {...props} defaultTab="recipes" />;
     case 'history':
       return <History {...props} />;
     case 'more':
@@ -132,14 +122,26 @@ export function App() {
   const toastSeqRef = useRef(0);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const busyRef = useRef(false);
+  const committing = useRef(false);
   const workerRef = useRef<Worker | null>(null);
+  // 全园预览仅驻留内存。切换候选不覆盖原存档，包括用户临时试用的阵型。
+  const previewOrigin = useRef<Save | null>(null);
   const activeRequestRef = useRef<{ id: number; gardenKey: string } | null>(null);
   const requestSeqRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
+    const handleContextMenu = (event: MouseEvent) => {
+      const target = event.target;
+      if (target instanceof Element && target.closest('input, textarea, select, [contenteditable="true"]')) {
+        return;
+      }
+      event.preventDefault();
+    };
+    window.addEventListener('contextmenu', handleContextMenu, { capture: true });
     return () => {
       mountedRef.current = false;
+      window.removeEventListener('contextmenu', handleContextMenu, { capture: true });
       if (toastTimerRef.current) {
         clearTimeout(toastTimerRef.current);
         toastTimerRef.current = null;
@@ -169,14 +171,14 @@ export function App() {
   }, []);
 
   const persist = useCallback(
-    (next: Save, options?: { announce?: boolean; beforeWizard?: Save }): Promise<boolean> => {
+    (next: Save, options?: { announce?: boolean; beforeWizard?: Save; beforeReorder?: Save }): Promise<boolean> => {
       if (!loadedRef.current) return Promise.resolve(false);
       const seq = ++saveSeqRef.current;
       if (mountedRef.current) setSaveState('saving');
       const run = saveChainRef.current.then(async (): Promise<boolean> => {
         let failure: unknown = null;
         try {
-          await save(next, options?.beforeWizard);
+          await save(next, options?.beforeWizard, options?.beforeReorder);
         } catch (error) {
           failure = error;
         }
@@ -206,10 +208,20 @@ export function App() {
 
   const update = useCallback(
     (next: Save) => {
+      if (committing.current) return;
       if (!loadedRef.current) {
         notify('数据尚未加载完成，请稍候');
         return;
       }
+      const preview = previewOrigin.current;
+      if (preview && next.garden === sRef.current?.garden) {
+        if (!next.plans.length) previewOrigin.current = null;
+        const displayed = next.plans.length ? next : preview;
+        sRef.current = displayed;
+        setS(displayed);
+        return;
+      }
+      previewOrigin.current = null;
       sRef.current = next;
       setS(next);
       persist(next);
@@ -219,12 +231,35 @@ export function App() {
 
   const flushSave = useCallback(
     (announce = false) => {
-      const current = sRef.current;
+      if (committing.current) return;
+      const current = previewOrigin.current ?? sRef.current;
       if (!current || !loadedRef.current) return;
       persist(current, { announce });
     },
     [persist],
   );
+
+  const commit = useCallback(async (next: Save, beforeReorder?: Save) => {
+    if (!loadedRef.current || busyRef.current || committing.current) {
+      notify('正在处理，请稍后再试');
+      return false;
+    }
+    committing.current = true;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      const original = beforeReorder ? previewOrigin.current ?? beforeReorder : undefined;
+      if (!(await persist(next, { beforeReorder: original }))) return false;
+      previewOrigin.current = null;
+      sRef.current = next;
+      setS(next);
+      return true;
+    } finally {
+      committing.current = false;
+      busyRef.current = false;
+      if (mountedRef.current) setBusy(false);
+    }
+  }, [notify, persist]);
 
   const ensureWorker = useCallback((): Worker | null => {
     if (workerRef.current) return workerRef.current;
@@ -269,7 +304,7 @@ export function App() {
       const clearPlans = () => {
         const latest = sRef.current;
         if (!latest) return;
-        if (latest.plans.length === 0 && latest.selected === 0 && latest.checked.length === 0) return;
+        if (!previewOrigin.current && latest.plans.length === 0 && latest.selected === 0 && latest.checked.length === 0) return;
         update({ ...latest, plans: [], selected: 0, checked: [] });
       };
 
@@ -317,10 +352,10 @@ export function App() {
       }
 
       const phase: Phase = requestedPhase ?? recommendedPhase(next.garden);
-      const previous = sRef.current;
+      const previous = previewOrigin.current ?? sRef.current;
       const original = wizard && previous?.ready ? previous : undefined;
       let prepared = next;
-      if (phase === 'initial' && wizard !== 'import') {
+      if (phase === 'initial' && wizard && wizard !== 'import') {
         try {
           prepared = { ...backupInitial(next, original), garden: next.garden };
         } catch (error) {
@@ -329,11 +364,13 @@ export function App() {
         }
       }
 
+      const preview = !wizard && phase === 'initial';
+      previewOrigin.current = preview ? previous : null;
       if (!wizard) {
         sRef.current = prepared;
         setS(prepared);
       }
-      const saved = persist(prepared, { beforeWizard: original });
+      const saved = preview ? Promise.resolve(true) : persist(prepared, { beforeWizard: original });
 
       const launch = (target: Save): void => {
         const worker = ensureWorker();
@@ -348,12 +385,7 @@ export function App() {
         busyRef.current = true;
         if (mountedRef.current) setBusy(true);
         try {
-          const budgetForPlan = phase === 'daily' ? dailyRemainingBudget(target) : null;
-          const gardenForWorker =
-            phase === 'daily' && budgetForPlan !== null
-              ? { ...target.garden, budget: budgetForPlan }
-              : target.garden;
-          worker.postMessage({ garden: gardenForWorker, phase });
+          worker.postMessage({ garden: target.garden, phase });
         } catch (error) {
           activeRequestRef.current = null;
           busyRef.current = false;
@@ -424,21 +456,13 @@ export function App() {
       setLoadError(null);
     }
     try {
-      const rawLoaded = await load();
+      const loaded = await load();
       if (!mountedRef.current) return;
-      const loaded = withoutStalePlans(rawLoaded);
       loadedRef.current = true;
       sRef.current = loaded;
       setS(loaded);
       setPage('home');
       setSaveState('saved');
-      if (loaded !== rawLoaded) {
-        try {
-          await save(loaded);
-        } catch {
-          // 忽略清理写回失败。
-        }
-      }
     } catch (error) {
       if (!mountedRef.current) return;
       loadedRef.current = false;
@@ -481,7 +505,7 @@ export function App() {
     );
   }
 
-  const pageProps: Props = { s, update, go, notify, generate, busy };
+  const pageProps: Props = { s, update, commit, go, notify, generate, busy };
   const toastNode = toast ? (
     <div className="pf-toast" role="status" aria-live="polite">
       <Info size={15} aria-hidden="true" />
@@ -516,7 +540,7 @@ export function App() {
               <BrandLockup />
             </button>
 
-            <nav className="pf-nav pf-cocoa-dock" aria-label="主导航">
+            <nav className="pf-nav pf-cocoa-dock" aria-label="主导航" data-tour="top-nav">
               {NAV_ITEMS.map((item) => {
                 const active = item.matches.includes(page);
                 const Icon = item.icon;

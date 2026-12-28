@@ -445,7 +445,7 @@ export function fresh(): Save {
       goalGroups: DEFAULT_GOAL_GROUPS,
       formation: 'optimal',
       target: '炽橙向日葵',
-      budget: 5,
+      budget: null,
       rules: defaultRules(),
       recipes: recipes.map((recipe) => ({ ...recipe })),
     },

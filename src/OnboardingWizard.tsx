@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, PointerEvent as ReactPointerEvent } from 'react';
 import {
   ArrowLeft,
@@ -8,19 +8,24 @@ import {
   Eraser,
   Grid2x2,
   ListChecks,
+  Maximize2,
   Minus,
   Paintbrush,
+  Pencil,
   Plus,
   ScanSearch,
   Search,
   Sparkles,
   Square,
+  Tags,
   Trash2,
   Upload,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { flowers, stages } from './data';
-import { changed, parseSave, parseText } from './store';
+import { changed, parseImportedSave, parseText } from './store';
 import type { BoundaryMode, Field, Formation, Garden, Save, Stock, Tile } from './model';
 import { FormationPicker, formationCardOf } from './FormationPicker';
 import { SharePanel } from './SharePanel';
@@ -395,6 +400,23 @@ export function OnboardingWizard({ s, notify, onFinish, busy, onClose }: Onboard
     return seed;
   });
   const paintingRef = useRef(false);
+  const drawViewportRef = useRef<HTMLDivElement>(null);
+  const drawPanRef = useRef<{ pointerId: number; x: number; y: number; sl: number; st: number } | null>(null);
+  const [drawCellPx, setDrawCellPx] = useState<number>(18);
+  const [selectedFieldId, setSelectedFieldId] = useState<string>('');
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [batchOpen, setBatchOpen] = useState(false);
+  const [batchPrefix, setBatchPrefix] = useState('花田');
+  const [customNames, setCustomNames] = useState<Record<string, string>>(() => {
+    const init: Record<string, string> = {};
+    for (const f of s.garden.fields) init[f.id] = f.name;
+    return init;
+  });
+  const [rectNames, setRectNames] = useState<Record<string, string>>({});
+  const fieldNameAnchorRef = useRef<Map<string, { x: number; y: number; w: number; h: number; name: string }>>(
+    new Map(s.garden.fields.map((f) => [f.id, { x: f.x, y: f.y, w: f.w, h: f.h, name: f.name }])),
+  );
 
   // Step 3: 阵型
   const [formation, setFormation] = useState<Formation>(s.garden.formation ?? 'optimal');
@@ -460,6 +482,188 @@ export function OnboardingWizard({ s, notify, onFinish, busy, onClose }: Onboard
     }
     return compilePaintedGridToFields(painted, boundary);
   }, [mapMode, importedMap, rectList, painted, boundary]);
+
+  const namedCompiledMap = useMemo(() => {
+    const fields = compiledMap.fields.map((f, idx) => {
+      if (mapMode === 'preset') {
+        const rectItem = rectList[idx];
+        const custom = rectItem ? rectNames[rectItem.id] : undefined;
+        return custom ? { ...f, name: custom } : f;
+      }
+      const direct = customNames[f.id];
+      if (direct) return { ...f, name: direct };
+      // 手绘重编译时按外接框重叠保留用户已改过的名称
+      let matchedName: string | undefined;
+      let bestArea = 0;
+      for (const prev of fieldNameAnchorRef.current.values()) {
+        const ix1 = Math.max(f.x, prev.x);
+        const iy1 = Math.max(f.y, prev.y);
+        const ix2 = Math.min(f.x + f.w - 1, prev.x + prev.w - 1);
+        const iy2 = Math.min(f.y + f.h - 1, prev.y + prev.h - 1);
+        if (ix2 >= ix1 && iy2 >= iy1) {
+          const area = (ix2 - ix1 + 1) * (iy2 - iy1 + 1);
+          if (area > bestArea) {
+            bestArea = area;
+            matchedName = prev.name;
+          }
+        }
+      }
+      return matchedName ? { ...f, name: matchedName } : f;
+    });
+    return { fields, tiles: compiledMap.tiles };
+  }, [compiledMap, mapMode, rectList, rectNames, customNames]);
+
+  useEffect(() => {
+    if (mapMode === 'preset') return;
+    const nextAnchors = new Map<string, { x: number; y: number; w: number; h: number; name: string }>();
+    for (const f of namedCompiledMap.fields) {
+      nextAnchors.set(f.id, { x: f.x, y: f.y, w: f.w, h: f.h, name: f.name });
+    }
+    fieldNameAnchorRef.current = nextAnchors;
+  }, [namedCompiledMap.fields, mapMode]);
+
+  const [cw, ch] = CANVAS_DIMS[canvasSize];
+
+  const fitDrawCanvas = () => {
+    const vp = drawViewportRef.current;
+    if (!vp) return;
+    const availW = Math.max(120, vp.clientWidth - 48);
+    const availH = Math.max(120, vp.clientHeight - 48);
+    const next = Math.floor(Math.min(availW / cw, availH / ch));
+    setDrawCellPx(Math.max(9, Math.min(34, next)));
+  };
+
+  useEffect(() => {
+    if (step !== 2 || mapMode !== 'draw') return;
+    const raf = requestAnimationFrame(fitDrawCanvas);
+    return () => cancelAnimationFrame(raf);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [step, mapMode, cw, ch]);
+
+  useEffect(() => {
+    if (step !== 2 || mapMode !== 'draw') return undefined;
+    const vp = drawViewportRef.current;
+    if (!vp) return undefined;
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      setDrawCellPx((prev) => Math.max(8, Math.min(42, prev + (event.deltaY < 0 ? 2 : -2))));
+    };
+    vp.addEventListener('wheel', onWheel, { passive: false });
+    return () => vp.removeEventListener('wheel', onWheel);
+  }, [step, mapMode]);
+
+  const applyRename = (fieldId: string, idx: number, raw: string) => {
+    const trimmed = raw.trim();
+    setRenamingId(null);
+    if (!trimmed) return;
+    if (mapMode === 'preset') {
+      const rectItem = rectList[idx];
+      if (!rectItem) return;
+      setRectNames((prev) => ({ ...prev, [rectItem.id]: trimmed }));
+      return;
+    }
+    setCustomNames((prev) => ({ ...prev, [fieldId]: trimmed }));
+    const f = namedCompiledMap.fields.find((x) => x.id === fieldId);
+    if (f) {
+      fieldNameAnchorRef.current.set(f.id, { x: f.x, y: f.y, w: f.w, h: f.h, name: trimmed });
+    }
+  };
+
+  const batchRenameByColumns = () => {
+    const fields = namedCompiledMap.fields;
+    if (fields.length === 0) return;
+    const xs = fields.map((f) => f.x + f.w / 2);
+    const minX = Math.min(...xs);
+    const maxX = Math.max(...xs);
+    const split = maxX - minX > 6;
+    const mid = (minX + maxX) / 2;
+    const sorted = [...fields].sort((a, b) => a.y - b.y || a.x - b.x);
+    let leftIdx = 0;
+    let rightIdx = 0;
+    const nextMap: Record<string, string> = {};
+    sorted.forEach((f, i) => {
+      if (!split) {
+        nextMap[f.id] = `花田·${i + 1}`;
+      } else if (f.x + f.w / 2 < mid) {
+        leftIdx += 1;
+        nextMap[f.id] = `左侧·${leftIdx}`;
+      } else {
+        rightIdx += 1;
+        nextMap[f.id] = `右侧·${rightIdx}`;
+      }
+    });
+    if (mapMode === 'preset') {
+      const nextRect: Record<string, string> = {};
+      fields.forEach((f, idx) => {
+        const item = rectList[idx];
+        if (item && nextMap[f.id]) nextRect[item.id] = nextMap[f.id]!;
+      });
+      setRectNames((prev) => ({ ...prev, ...nextRect }));
+    } else {
+      setCustomNames((prev) => ({ ...prev, ...nextMap }));
+      for (const f of fields) {
+        const nm = nextMap[f.id];
+        if (nm) fieldNameAnchorRef.current.set(f.id, { x: f.x, y: f.y, w: f.w, h: f.h, name: nm });
+      }
+    }
+    setBatchOpen(false);
+    notify(split ? `已按左右列命名（左 ${leftIdx} / 右 ${rightIdx}）` : `已按顺序命名 ${fields.length} 块农田`);
+  };
+
+  const batchRenameByPrefix = () => {
+    const prefix = batchPrefix.trim() || '花田';
+    const fields = namedCompiledMap.fields;
+    if (fields.length === 0) return;
+    const nextMap: Record<string, string> = {};
+    fields.forEach((f, idx) => {
+      nextMap[f.id] = `${prefix}·${idx + 1}`;
+    });
+    if (mapMode === 'preset') {
+      const nextRect: Record<string, string> = {};
+      fields.forEach((f, idx) => {
+        const item = rectList[idx];
+        if (item && nextMap[f.id]) nextRect[item.id] = nextMap[f.id]!;
+      });
+      setRectNames((prev) => ({ ...prev, ...nextRect }));
+    } else {
+      setCustomNames((prev) => ({ ...prev, ...nextMap }));
+      for (const f of fields) {
+        const nm = nextMap[f.id];
+        if (nm) fieldNameAnchorRef.current.set(f.id, { x: f.x, y: f.y, w: f.w, h: f.h, name: nm });
+      }
+    }
+    setBatchOpen(false);
+    notify(`已批量命名为「${prefix}·1 ~ ${fields.length}」`);
+  };
+
+  const focusFieldOnCanvas = (fieldId: string) => {
+    setSelectedFieldId(fieldId);
+    const f = namedCompiledMap.fields.find((x) => x.id === fieldId);
+    const vp = drawViewportRef.current;
+    if (!f || !vp || mapMode !== 'draw') return;
+    const targetLeft = Math.max(0, (f.x - 1) * (drawCellPx + 2) - vp.clientWidth / 3);
+    const targetTop = Math.max(0, (f.y - 1) * (drawCellPx + 2) - vp.clientHeight / 3);
+    vp.scrollTo({ left: targetLeft, top: targetTop, behavior: 'smooth' });
+  };
+
+  const startDrawPan = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 2 && e.button !== 1) return;
+    e.preventDefault();
+    const vp = e.currentTarget;
+    try { vp.setPointerCapture?.(e.pointerId); } catch { /* 忽略不支持捕获的环境 */ }
+    drawPanRef.current = { pointerId: e.pointerId, x: e.clientX, y: e.clientY, sl: vp.scrollLeft, st: vp.scrollTop };
+  };
+
+  const moveDrawPan = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const p = drawPanRef.current;
+    if (!p || p.pointerId !== e.pointerId) return;
+    e.currentTarget.scrollLeft = p.sl - (e.clientX - p.x);
+    e.currentTarget.scrollTop = p.st - (e.clientY - p.y);
+  };
+
+  const endDrawPan = () => {
+    drawPanRef.current = null;
+  };
 
   const changeCanvasSize = (size: CanvasPreset) => {
     const [nextWidth, nextHeight] = CANVAS_DIMS[size];
@@ -583,7 +787,7 @@ export function OnboardingWizard({ s, notify, onFinish, busy, onClose }: Onboard
     if (!file) return;
     try {
       const text = await file.text();
-      const parsed = parseSave(text);
+      const parsed = parseImportedSave(text);
       if (window.confirm('导入将替换整个存档并退出向导，当前草稿会丢弃。确认导入？')) {
         onFinish(parsed, 'import');
       }
@@ -591,8 +795,6 @@ export function OnboardingWizard({ s, notify, onFinish, busy, onClose }: Onboard
       notify(err instanceof Error ? err.message : '导入失败');
     }
   };
-
-  const [cw, ch] = CANVAS_DIMS[canvasSize];
 
   const paintCell = (x: number, y: number, mode: 'paint' | 'erase') => {
     const key = `${x},${y}`;
@@ -608,6 +810,7 @@ export function OnboardingWizard({ s, notify, onFinish, busy, onClose }: Onboard
   };
 
   const handleCanvasDown = (e: ReactPointerEvent<HTMLDivElement>, x: number, y: number) => {
+    if (e.button !== 0) return;
     e.preventDefault();
     if (brush === 'rect') {
       setRectAnchor([x, y]);
@@ -666,8 +869,8 @@ export function OnboardingWizard({ s, notify, onFinish, busy, onClose }: Onboard
 
     const nextGarden: Garden = {
       ...s.garden,
-      fields: compiledMap.fields,
-      tiles: compiledMap.tiles,
+      fields: namedCompiledMap.fields,
+      tiles: namedCompiledMap.tiles,
       locks: [],
       layout: {},
       stock: nextStock,
@@ -807,17 +1010,19 @@ export function OnboardingWizard({ s, notify, onFinish, busy, onClose }: Onboard
 
             {entryMode === 'scan' && (
               <>
-                <FlowerScanPanel
-                  s={draftSave}
-                  protectedKeys={edited.current}
-                  update={(nextSave) => {
-                    setDraftSave(nextSave);
-                    setDraft((current) => mergeWizardStock(current, draftSave.garden.stock, nextSave.garden.stock));
-                  }}
-                  notify={notify}
-                  onClose={() => navigate('manual')}
-                  controllerRef={scanController}
-                />
+                <div className="pfow-step1-body">
+                  <FlowerScanPanel
+                    s={draftSave}
+                    protectedKeys={edited.current}
+                    update={(nextSave) => {
+                      setDraftSave(nextSave);
+                      setDraft((current) => mergeWizardStock(current, draftSave.garden.stock, nextSave.garden.stock));
+                    }}
+                    notify={notify}
+                    onClose={() => navigate('manual')}
+                    controllerRef={scanController}
+                  />
+                </div>
                 <footer className="pfow-foot">
                   <div className="pfow-foot-info">
                     已录入 <strong>{stockTotals.kinds}</strong> 种 · 成熟花 <strong>{stockTotals.plant}</strong> 株 · 花苞{' '}
@@ -953,86 +1158,88 @@ export function OnboardingWizard({ s, notify, onFinish, busy, onClose }: Onboard
 
             {entryMode === 'paste' && (
               <>
-                <div className="pfow-paste-pane">
-                  <p className="pfow-paste-hint">
-                    直接粘贴整段数量清单，支持换行、逗号或顿号分隔；点击「写入清单」或「下一步」会自动识别合并。
-                  </p>
-                  <textarea
-                    rows={5}
-                    value={pasteText}
-                    onChange={(e) => setPasteText(e.target.value)}
-                    placeholder="例如：12个红向日葵花株、12个黄向日葵花株、4个炽橙向日葵花苞"
-                  />
-                  <div className="pfow-subbox-foot">
-                    <span className={pastePreview.errors.length > 0 ? 'pfow-err' : 'pfow-muted'}>
-                      {pastePreview.errors.length > 0
-                        ? pastePreview.errors[0]
-                        : pasteText.trim()
-                          ? `已识别 ${pastePreview.items.length} 条记录`
-                          : '等待粘贴文本…'}
-                    </span>
-                    <div className="pfow-paste-actions">
-                      {stockTotals.kinds > 0 && (
+                <div className="pfow-step1-body">
+                  <div className="pfow-paste-pane">
+                    <p className="pfow-paste-hint">
+                      直接粘贴整段数量清单，支持换行、逗号或顿号分隔；点击「写入清单」或「下一步」会自动识别合并。
+                    </p>
+                    <textarea
+                      rows={5}
+                      value={pasteText}
+                      onChange={(e) => setPasteText(e.target.value)}
+                      placeholder="例如：12个红向日葵花株、12个黄向日葵花株、4个炽橙向日葵花苞"
+                    />
+                    <div className="pfow-subbox-foot">
+                      <span className={pastePreview.errors.length > 0 ? 'pfow-err' : 'pfow-muted'}>
+                        {pastePreview.errors.length > 0
+                          ? pastePreview.errors[0]
+                          : pasteText.trim()
+                            ? `已识别 ${pastePreview.items.length} 条记录`
+                            : '等待粘贴文本…'}
+                      </span>
+                      <div className="pfow-paste-actions">
+                        {stockTotals.kinds > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              edited.current.clear();
+                              setDraftSave((prev) => ({ ...prev, garden: { ...prev.garden, stock: {} } }));
+                              setDraft({});
+                              notify('已清空当前清单');
+                            }}
+                          >
+                            清空清单
+                          </button>
+                        )}
                         <button
                           type="button"
-                          onClick={() => {
-                            edited.current.clear();
-                            setDraftSave((prev) => ({ ...prev, garden: { ...prev.garden, stock: {} } }));
-                            setDraft({});
-                            notify('已清空当前清单');
-                          }}
+                          className="primary"
+                          disabled={!pasteText.trim() || pastePreview.errors.length > 0}
+                          onClick={applyPaste}
                         >
-                          清空清单
+                          写入清单
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        className="primary"
-                        disabled={!pasteText.trim() || pastePreview.errors.length > 0}
-                        onClick={applyPaste}
-                      >
-                        写入清单
-                      </button>
+                      </div>
                     </div>
+
+                    {pastePreview.items.length > 0 && pastePreview.errors.length === 0 && (
+                      <div className="pfow-paste-preview">
+                        <span className="pfow-chips-label">待写入预览（{pastePreview.items.length} 项）</span>
+                        <div className="pfow-paste-chips">
+                          {pastePreview.items.map((it, idx) => (
+                            <span key={`${it.id}-${it.stage}-${idx}`} className="pfow-paste-chip is-pending">
+                              <Bloom id={it.id} size={18} />
+                              <strong>{it.id}</strong>
+                              <small>{stages[it.stage]} ×{it.qty}</small>
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {!pasteText.trim() && recordedRows.length > 0 && (
+                      <div className="pfow-paste-preview">
+                        <span className="pfow-chips-label">
+                          已写入清单（{stockTotals.kinds} 种 · 成熟花 {stockTotals.plant} 株 · 花苞 {stockTotals.bud} 株）
+                        </span>
+                        <div className="pfow-paste-chips">
+                          {recordedRows.map((row) => (
+                            <span key={row.id} className="pfow-paste-chip">
+                              <Bloom id={row.id} size={18} />
+                              <strong>{row.id}</strong>
+                              <small>
+                                {row.plant > 0 ? `${stages.plant}${row.plant}` : ''}
+                                {row.plant > 0 && row.bud > 0 ? ' · ' : ''}
+                                {row.bud > 0 ? `${stages.bud}${row.bud}` : ''}
+                                {(row.plant > 0 || row.bud > 0) && row.other > 0 ? ' · ' : ''}
+                                {row.other > 0 ? `其他${row.other}` : ''}
+                              </small>
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
-
-                  {pastePreview.items.length > 0 && pastePreview.errors.length === 0 && (
-                    <div className="pfow-paste-preview">
-                      <span className="pfow-chips-label">待写入预览（{pastePreview.items.length} 项）</span>
-                      <div className="pfow-paste-chips">
-                        {pastePreview.items.map((it, idx) => (
-                          <span key={`${it.id}-${it.stage}-${idx}`} className="pfow-paste-chip is-pending">
-                            <Bloom id={it.id} size={18} />
-                            <strong>{it.id}</strong>
-                            <small>{stages[it.stage]} ×{it.qty}</small>
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {!pasteText.trim() && recordedRows.length > 0 && (
-                    <div className="pfow-paste-preview">
-                      <span className="pfow-chips-label">
-                        已写入清单（{stockTotals.kinds} 种 · 成熟花 {stockTotals.plant} 株 · 花苞 {stockTotals.bud} 株）
-                      </span>
-                      <div className="pfow-paste-chips">
-                        {recordedRows.map((row) => (
-                          <span key={row.id} className="pfow-paste-chip">
-                            <Bloom id={row.id} size={18} />
-                            <strong>{row.id}</strong>
-                            <small>
-                              {row.plant > 0 ? `${stages.plant}${row.plant}` : ''}
-                              {row.plant > 0 && row.bud > 0 ? ' · ' : ''}
-                              {row.bud > 0 ? `${stages.bud}${row.bud}` : ''}
-                              {(row.plant > 0 || row.bud > 0) && row.other > 0 ? ' · ' : ''}
-                              {row.other > 0 ? `其他${row.other}` : ''}
-                            </small>
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  )}
                 </div>
 
                 <footer className="pfow-foot">
@@ -1058,23 +1265,25 @@ export function OnboardingWizard({ s, notify, onFinish, busy, onClose }: Onboard
             )}
 
             {entryMode === 'share' && (
-              <SharePanel
-                inline
-                s={draftSave}
-                draftFields={compiledMap.fields}
-                update={(nextSave) => {
-                  setDraftSave(nextSave);
-                  setDraft((current) => mergeWizardStock(current, draftSave.garden.stock, nextSave.garden.stock));
-                  if (nextSave.garden.fields.length > 0) {
-                    setImportedMap({ fields: nextSave.garden.fields, tiles: nextSave.garden.tiles });
-                    setMapMode('imported');
-                  }
-                }}
-                notify={notify}
-                onCancel={() => navigate(2)}
-                cancelLabel="跳过，直接选农田"
-                onImported={() => navigate(2)}
-              />
+              <div className="pfow-step1-body">
+                <SharePanel
+                  inline
+                  s={draftSave}
+                  draftFields={namedCompiledMap.fields}
+                  update={(nextSave) => {
+                    setDraftSave(nextSave);
+                    setDraft((current) => mergeWizardStock(current, draftSave.garden.stock, nextSave.garden.stock));
+                    if (nextSave.garden.fields.length > 0) {
+                      setImportedMap({ fields: nextSave.garden.fields, tiles: nextSave.garden.tiles });
+                      setMapMode('imported');
+                    }
+                  }}
+                  notify={notify}
+                  onCancel={() => navigate(2)}
+                  cancelLabel="跳过，直接选农田"
+                  onImported={() => navigate(2)}
+                />
+              </div>
             )}
           </section>
         )}
@@ -1082,7 +1291,17 @@ export function OnboardingWizard({ s, notify, onFinish, busy, onClose }: Onboard
         {step === 2 && (
           <section className="pfow-card" aria-label="第 2 步 农田版式">
             <div className="pfow-card-head">
-              <h1>选择或手绘农田地图</h1>
+              <div className="pfow-step2-title">
+                <h1>选择或手绘农田地图</h1>
+                <label className={`pfow-boundary-pill${boundary === 'open_grass' ? ' is-on' : ''}`}>
+                  <input
+                    type="checkbox"
+                    checked={boundary === 'open_grass'}
+                    onChange={(e) => setBoundary(e.target.checked ? 'open_grass' : 'closed')}
+                  />
+                  <span>外圈为开放草地（边缘可往草地长新花）</span>
+                </label>
+              </div>
               <div className="pfow-mode-tabs">
                 {importedMap && (
                   <button
@@ -1113,263 +1332,452 @@ export function OnboardingWizard({ s, notify, onFinish, busy, onClose }: Onboard
               </div>
             </div>
 
-            {mapMode === 'imported' && importedMap ? (
-              <div className="pfow-norm-wrap">
-                <div className="pfow-paste-pane">
-                  <p className="pfow-paste-hint">
-                    已保留分享码带入的 {importedMap.fields.length} 块农田（共 {netFieldCells} 格）。如需调整，可切换到「规范农田模板」或「手绘不规则农田」。
-                  </p>
-                  <div className="pfow-chips-list">
-                    {importedMap.fields.map((f) => (
-                      <span key={f.id} className="pfow-field-chip">
-                        <strong>{f.name}</strong>
-                        <small>
-                          {f.w}×{f.h}（{f.w * f.h} 格）
-                        </small>
-                      </span>
-                    ))}
+            <div className="pfow-map-split">
+              <div className="pfow-map-left">
+                {mapMode === 'imported' && importedMap ? (
+                  <div className="pfow-left-scroll">
+                    <div className="pfow-paste-pane">
+                      <p className="pfow-paste-hint">
+                        已保留分享码带入的 {importedMap.fields.length} 块农田（共 {netFieldCells} 格）。点击右侧清单可高亮对应地块并改名；如需修改形状，切到「手绘不规则农田」。
+                      </p>
+                    </div>
+                    <div className="pfow-mini-map-box">
+                      {(() => {
+                        const fs = namedCompiledMap.fields;
+                        const maxX = Math.max(1, ...fs.map((f) => f.x + f.w - 1));
+                        const maxY = Math.max(1, ...fs.map((f) => f.y + f.h - 1));
+                        const unit = Math.max(6, Math.min(18, Math.floor(Math.min(540 / maxX, 340 / maxY))));
+                        return (
+                          <div className="pfow-mini-map" style={{ width: maxX * unit + 16, height: maxY * unit + 16 }}>
+                            {fs.map((f) => {
+                              const focused = selectedFieldId === f.id;
+                              const dimmed = Boolean(selectedFieldId && !focused);
+                              return (
+                                <button
+                                  key={f.id}
+                                  type="button"
+                                  className={`pfow-mini-field${focused ? ' is-focus' : ''}${dimmed ? ' is-dim' : ''}`}
+                                  style={{
+                                    left: (f.x - 1) * unit + 8,
+                                    top: (f.y - 1) * unit + 8,
+                                    width: f.w * unit,
+                                    height: f.h * unit,
+                                  }}
+                                  onClick={() => setSelectedFieldId(f.id)}
+                                  title={`${f.name}（${f.w}×${f.h}）`}
+                                >
+                                  <span>{f.name}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        );
+                      })()}
+                    </div>
                   </div>
-                </div>
-              </div>
-            ) : mapMode === 'big' ? (
-              <div className="pfow-norm-wrap">
-                <div className="pfow-paste-pane">
-                  <p className="pfow-paste-hint">
-                    已选择「超大 24 块大田」：左侧 8 块 17×4，右侧 16 块 20×2，共 {compiledMap.fields.length} 块、{netFieldCells} 格。
-                    每块田上下隔 1 行，左右两列之间留 3 列道路（坐标范围 1–40 列 × 1–47 行）。
-                    如位置与游戏不一致，可切到「手绘不规则农田」，使用 48×50 大画布自行调整。
-                  </p>
-                  <div className="pfow-chips-list">
-                    {compiledMap.fields.map((f) => (
-                      <span key={f.id} className="pfow-field-chip">
-                        <strong>{f.name}</strong>
-                        <small>{f.w}×{f.h}（{f.x},{f.y} 起）</small>
-                      </span>
-                    ))}
+                ) : mapMode === 'big' ? (
+                  <div className="pfow-left-scroll">
+                    <div className="pfow-paste-pane">
+                      <p className="pfow-paste-hint">
+                        已选择「超大 24 块大田」：左侧 8 块 17×4，右侧 16 块 20×2，共 {namedCompiledMap.fields.length} 块、{netFieldCells} 格。
+                        点击右侧列表可高亮对应田块并改名；如需调整位置，切到「手绘不规则农田」。
+                      </p>
+                    </div>
+                    <div className="pfow-mini-map-box">
+                      {(() => {
+                        const fs = namedCompiledMap.fields;
+                        const maxX = Math.max(1, ...fs.map((f) => f.x + f.w - 1));
+                        const maxY = Math.max(1, ...fs.map((f) => f.y + f.h - 1));
+                        const unit = Math.max(5, Math.min(12, Math.floor(Math.min(540 / maxX, 340 / maxY))));
+                        return (
+                          <div className="pfow-mini-map" style={{ width: maxX * unit + 16, height: maxY * unit + 16 }}>
+                            {fs.map((f) => {
+                              const focused = selectedFieldId === f.id;
+                              const dimmed = Boolean(selectedFieldId && !focused);
+                              return (
+                                <button
+                                  key={f.id}
+                                  type="button"
+                                  className={`pfow-mini-field${focused ? ' is-focus' : ''}${dimmed ? ' is-dim' : ''}`}
+                                  style={{
+                                    left: (f.x - 1) * unit + 8,
+                                    top: (f.y - 1) * unit + 8,
+                                    width: f.w * unit,
+                                    height: f.h * unit,
+                                  }}
+                                  onClick={() => setSelectedFieldId(f.id)}
+                                  title={`${f.name}（${f.w}×${f.h}）`}
+                                >
+                                  <span>{f.name}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        );
+                      })()}
+                    </div>
                   </div>
-                </div>
-              </div>
-            ) : mapMode === 'preset' ? (
-              <div className="pfow-norm-wrap">
-                <div className="pfow-preset-grid">
-                  {[
-                    { w: 3, h: 3, title: '3×3 方田', tag: '入门', desc: '共 9 格' },
-                    { w: 4, h: 4, title: '4×4 方田', tag: '小巧', desc: '共 16 格' },
-                    { w: 5, h: 5, title: '5×5 方田', tag: '均衡', desc: '共 25 格' },
-                  ].map((card) => {
-                    const active = rectList.length === 1 && rectList[0]?.w === card.w && rectList[0]?.h === card.h;
-                    return (
+                ) : mapMode === 'preset' ? (
+                  <div className="pfow-left-scroll">
+                    <div className="pfow-preset-grid">
+                      {[
+                        { w: 3, h: 3, title: '3×3 方田', tag: '入门', desc: '共 9 格' },
+                        { w: 4, h: 4, title: '4×4 方田', tag: '小巧', desc: '共 16 格' },
+                        { w: 5, h: 5, title: '5×5 方田', tag: '均衡', desc: '共 25 格' },
+                      ].map((card) => {
+                        const active = rectList.length === 1 && rectList[0]?.w === card.w && rectList[0]?.h === card.h;
+                        return (
+                          <button
+                            key={card.title}
+                            type="button"
+                            className={`pfow-preset-card${active ? ' is-selected' : ''}`}
+                            onClick={() => replaceSingleOrAddPreset(card.w, card.h)}
+                          >
+                            <div className="pfow-preset-top">
+                              <strong>{card.title}</strong>
+                              <em>{card.tag}</em>
+                            </div>
+                            <span>{card.desc}（有多块可点下方添加）</span>
+                          </button>
+                        );
+                      })}
                       <button
-                        key={card.title}
                         type="button"
-                        className={`pfow-preset-card${active ? ' is-selected' : ''}`}
-                        onClick={() => replaceSingleOrAddPreset(card.w, card.h)}
+                        className="pfow-preset-card"
+                        onClick={() => setMapMode('big')}
                       >
                         <div className="pfow-preset-top">
-                          <strong>{card.title}</strong>
-                          <em>{card.tag}</em>
+                          <strong>超大 24 块大田</strong>
+                          <em>大田</em>
                         </div>
-                        <span>{card.desc}（有多块可点下方添加）</span>
+                        <span>左 8 块 17×4 · 右 16 块 20×2，共 1184 格</span>
                       </button>
-                    );
-                  })}
-                  <button
-                    type="button"
-                    className="pfow-preset-card"
-                    onClick={() => setMapMode('big')}
-                  >
-                    <div className="pfow-preset-top">
-                      <strong>超大 24 块大田</strong>
-                      <em>大田</em>
-                    </div>
-                    <span>左 8 块 17×4 · 右 16 块 20×2，共 1184 格</span>
-                  </button>
-                  <div className="pfow-preset-card pfow-custom-card">
-                    <div className="pfow-preset-top">
-                      <strong>自定义矩形</strong>
-                      <em>自由</em>
-                    </div>
-                    <div className="pfow-custom-dims">
-                      <label>
-                        宽
-                        <input
-                          type="number"
-                          min={1}
-                          max={100}
-                          value={customW}
-                          onChange={(e) => setCustomW(Number(e.target.value) || 1)}
-                        />
-                      </label>
-                      <span>×</span>
-                      <label>
-                        高
-                        <input
-                          type="number"
-                          min={1}
-                          max={100}
-                          value={customH}
-                          onChange={(e) => setCustomH(Number(e.target.value) || 1)}
-                        />
-                      </label>
-                      <button
-                        type="button"
-                        className="pfow-mini-add"
-                        onClick={() => addRectField(customW, customH)}
-                      >
-                        <Plus size={13} />
-                        添加
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="pfow-field-chips">
-                  <span className="pfow-chips-label">已选规范农田（{rectList.length} 块）</span>
-                  <div className="pfow-chips-list">
-                    {rectList.map((item, idx) => (
-                      <span key={item.id} className="pfow-field-chip">
-                        <strong>农田·{idx + 1}</strong>
-                        <small>{item.w}×{item.h}（{item.w * item.h} 格）</small>
-                        {rectList.length > 1 && (
+                      <div className="pfow-preset-card pfow-custom-card">
+                        <div className="pfow-preset-top">
+                          <strong>自定义矩形</strong>
+                          <em>自由</em>
+                        </div>
+                        <div className="pfow-custom-dims">
+                          <label>
+                            宽
+                            <input
+                              type="number"
+                              min={1}
+                              max={100}
+                              value={customW}
+                              onChange={(e) => setCustomW(Number(e.target.value) || 1)}
+                            />
+                          </label>
+                          <span>×</span>
+                          <label>
+                            高
+                            <input
+                              type="number"
+                              min={1}
+                              max={100}
+                              value={customH}
+                              onChange={(e) => setCustomH(Number(e.target.value) || 1)}
+                            />
+                          </label>
                           <button
                             type="button"
-                            aria-label={`移除农田 ${idx + 1}`}
-                            onClick={() => setRectList((prev) => prev.filter((x) => x.id !== item.id))}
+                            className="pfow-mini-add"
+                            onClick={() => addRectField(customW, customH)}
                           >
-                            <Trash2 size={12} />
+                            <Plus size={13} />
+                            添加
                           </button>
-                        )}
-                      </span>
-                    ))}
+                        </div>
+                      </div>
+                    </div>
                   </div>
-                </div>
-              </div>
-            ) : (
-              <div className="pfow-draw-wrap">
-                <div className="pfow-draw-bar">
-                  <div className="pfow-mode-tabs">
-                    <button
-                      type="button"
-                      className={brush === 'rect' ? 'is-active' : undefined}
-                      onClick={() => setBrush('rect')}
-                    >
-                      <Square size={13} />
-                      矩形拉框
-                    </button>
-                    <button
-                      type="button"
-                      className={brush === 'paint' ? 'is-active' : undefined}
-                      onClick={() => setBrush('paint')}
-                    >
-                      <Paintbrush size={13} />
-                      单格画笔
-                    </button>
-                    <button
-                      type="button"
-                      className={brush === 'erase' ? 'is-active' : undefined}
-                      onClick={() => setBrush('erase')}
-                    >
-                      <Eraser size={13} />
-                      橡皮擦除
-                    </button>
-                  </div>
-                  <div className="pfow-draw-actions">
-                    {CANVAS_PRESETS.map((preset) => (
-                      <button
-                        key={preset.key}
-                        type="button"
-                        className={canvasSize === preset.key ? 'is-active' : undefined}
-                        onClick={() => changeCanvasSize(preset.key)}
-                      >
-                        {preset.label}
-                      </button>
-                    ))}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const seed = new Set<string>();
-                        for (let y = 2; y <= 6; y += 1) {
-                          for (let x = 2; x <= 6; x += 1) seed.add(`${x},${y}`);
-                        }
-                        setPainted(seed);
-                      }}
-                    >
-                      填 5×5
-                    </button>
-                    <button type="button" onClick={() => setPainted(new Set())}>
-                      清空
-                    </button>
-                  </div>
-                </div>
+                ) : (
+                  <div className="pfow-draw-wrap">
+                    <div className="pfow-draw-bar">
+                      <div className="pfow-mode-tabs">
+                        <button
+                          type="button"
+                          className={brush === 'rect' ? 'is-active' : undefined}
+                          onClick={() => setBrush('rect')}
+                        >
+                          <Square size={13} />
+                          矩形拉框
+                        </button>
+                        <button
+                          type="button"
+                          className={brush === 'paint' ? 'is-active' : undefined}
+                          onClick={() => setBrush('paint')}
+                        >
+                          <Paintbrush size={13} />
+                          单格画笔
+                        </button>
+                        <button
+                          type="button"
+                          className={brush === 'erase' ? 'is-active' : undefined}
+                          onClick={() => setBrush('erase')}
+                        >
+                          <Eraser size={13} />
+                          橡皮擦除
+                        </button>
+                      </div>
+                      <div className="pfow-draw-actions">
+                        {CANVAS_PRESETS.map((preset) => (
+                          <button
+                            key={preset.key}
+                            type="button"
+                            className={canvasSize === preset.key ? 'is-active' : undefined}
+                            onClick={() => changeCanvasSize(preset.key)}
+                          >
+                            {preset.label}
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const seed = new Set<string>();
+                            for (let y = 2; y <= 6; y += 1) {
+                              for (let x = 2; x <= 6; x += 1) seed.add(`${x},${y}`);
+                            }
+                            setPainted(seed);
+                          }}
+                        >
+                          填 5×5
+                        </button>
+                        <button type="button" onClick={() => setPainted(new Set())}>
+                          清空
+                        </button>
+                      </div>
+                    </div>
 
-                <div className="pfow-meadow-canvas">
-                  <div
-                    className="pfow-paint-grid"
-                    style={{
-                      gridTemplateColumns: `22px repeat(${cw}, minmax(0, 1fr))`,
-                      width: cw <= 16 ? 'min(100%, 420px)' : cw <= 28 ? 'min(100%, 620px)' : 'min(100%, 920px)',
-                    }}
-                  >
-                    <span />
-                    {Array.from({ length: cw }, (_, rx) => (
-                      <span key={`cx-${rx}`} className="pfow-axis">{rx + 1}</span>
-                    ))}
-                    {Array.from({ length: ch }, (_, ry) => {
-                      const y = ry + 1;
-                      return (
-                        <div key={`ry-${ry}`} style={{ display: 'contents' }}>
-                          <span className="pfow-axis">{y}</span>
-                          {Array.from({ length: cw }, (_, rx) => {
-                            const x = rx + 1;
-                            const key = `${x},${y}`;
-                            const active = painted.has(key);
-                            const previewing = Boolean(
-                              rectAnchor &&
-                                rectHover &&
-                                x >= Math.min(rectAnchor[0], rectHover[0]) &&
-                                x <= Math.max(rectAnchor[0], rectHover[0]) &&
-                                y >= Math.min(rectAnchor[1], rectHover[1]) &&
-                                y <= Math.max(rectAnchor[1], rectHover[1]),
-                            );
+                    <div
+                      ref={drawViewportRef}
+                      className="pfow-meadow-canvas"
+                      onContextMenu={(e) => e.preventDefault()}
+                      onPointerDown={startDrawPan}
+                      onPointerMove={moveDrawPan}
+                      onPointerUp={endDrawPan}
+                      onPointerCancel={endDrawPan}
+                    >
+                      <div
+                        className="pfow-paint-plane"
+                        style={{
+                          width: 22 + cw * drawCellPx + cw * 2,
+                          height: 18 + ch * drawCellPx + ch * 2,
+                        }}
+                      >
+                        <div
+                          className="pfow-paint-grid"
+                          style={{
+                            gridTemplateColumns: `20px repeat(${cw}, ${drawCellPx}px)`,
+                            gridAutoRows: `${drawCellPx}px`,
+                          }}
+                        >
+                          <span className="pfow-axis" />
+                          {Array.from({ length: cw }, (_, rx) => (
+                            <span key={`cx-${rx}`} className="pfow-axis">{rx + 1}</span>
+                          ))}
+                          {Array.from({ length: ch }, (_, ry) => {
+                            const y = ry + 1;
                             return (
-                              <div
-                                key={key}
-                                role="button"
-                                tabIndex={-1}
-                                aria-label={`第${x}列第${y}行${active ? ' 已涂抹' : ''}`}
-                                className={`pfow-paint-cell${active ? ' is-soil' : ''}${previewing ? ' is-preview' : ''}`}
-                                onPointerDown={(e) => handleCanvasDown(e, x, y)}
-                                onPointerEnter={() => handleCanvasEnter(x, y)}
-                              />
+                              <div key={`ry-${ry}`} style={{ display: 'contents' }}>
+                                <span className="pfow-axis">{y}</span>
+                                {Array.from({ length: cw }, (_, rx) => {
+                                  const x = rx + 1;
+                                  const key = `${x},${y}`;
+                                  const active = painted.has(key);
+                                  const owner = active
+                                    ? namedCompiledMap.fields.find(
+                                        (f) => x >= f.x && x < f.x + f.w && y >= f.y && y < f.y + f.h,
+                                      )
+                                    : undefined;
+                                  const isFocused = Boolean(selectedFieldId && owner?.id === selectedFieldId);
+                                  const isDimmed = Boolean(selectedFieldId && owner && owner.id !== selectedFieldId);
+                                  const previewing = Boolean(
+                                    rectAnchor &&
+                                      rectHover &&
+                                      x >= Math.min(rectAnchor[0], rectHover[0]) &&
+                                      x <= Math.max(rectAnchor[0], rectHover[0]) &&
+                                      y >= Math.min(rectAnchor[1], rectHover[1]) &&
+                                      y <= Math.max(rectAnchor[1], rectHover[1]),
+                                  );
+                                  return (
+                                    <div
+                                      key={key}
+                                      role="button"
+                                      tabIndex={-1}
+                                      aria-label={`第${x}列第${y}行${active ? ' 已涂抹' : ''}`}
+                                      className={`pfow-paint-cell${active ? ' is-soil' : ''}${previewing ? ' is-preview' : ''}${isFocused ? ' is-field-focus' : ''}${isDimmed ? ' is-field-dim' : ''}`}
+                                      onPointerDown={(e) => handleCanvasDown(e, x, y)}
+                                      onPointerEnter={() => handleCanvasEnter(x, y)}
+                                    />
+                                  );
+                                })}
+                              </div>
                             );
                           })}
                         </div>
-                      );
-                    })}
-                  </div>
-                </div>
+                        {/* 田块名牌覆盖层（点击名牌反向高亮右侧条目） */}
+                        {namedCompiledMap.fields.map((f) => {
+                          const focused = selectedFieldId === f.id;
+                          return (
+                            <button
+                              key={`badge-${f.id}`}
+                              type="button"
+                              className={`pfow-canvas-badge${focused ? ' is-focus' : ''}`}
+                              style={{
+                                left: 22 + (f.x - 1) * (drawCellPx + 2),
+                                top: 20 + (f.y - 1) * (drawCellPx + 2),
+                              }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedFieldId((prev) => (prev === f.id ? '' : f.id));
+                              }}
+                              title={`${f.name}（${f.w}×${f.h}）· 点击高亮`}
+                            >
+                              {f.name}
+                            </button>
+                          );
+                        })}
+                      </div>
 
-                {compiledMap.fields.length > 0 && (
-                  <div className="pfow-chips-list">
-                    {compiledMap.fields.map((f) => (
-                      <span key={f.id} className="pfow-field-chip">
-                        <strong>{f.name}</strong>
-                        <small>{f.w}×{f.h}</small>
-                      </span>
-                    ))}
+                      <div className="pfow-draw-zoom" role="group" aria-label="画布缩放">
+                        <span className="pfow-draw-hint">右键拖动 · 滚轮缩放</span>
+                        <button
+                          type="button"
+                          aria-label="缩小画布"
+                          onClick={() => setDrawCellPx((v) => Math.max(8, v - 2))}
+                        >
+                          <ZoomOut size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="放大画布"
+                          onClick={() => setDrawCellPx((v) => Math.min(42, v + 2))}
+                        >
+                          <ZoomIn size={13} />
+                        </button>
+                        <button type="button" aria-label="适配画布" onClick={fitDrawCanvas}>
+                          <Maximize2 size={12} />
+                        </button>
+                      </div>
+                    </div>
                   </div>
                 )}
               </div>
-            )}
 
-            <label className="pfow-boundary-row">
-              <input
-                type="checkbox"
-                checked={boundary === 'open_grass'}
-                onChange={(e) => setBoundary(e.target.checked ? 'open_grass' : 'closed')}
-              />
-              <span>农田外圈为开放草地（边缘可往草地长新花）</span>
-            </label>
+              <aside className="pfow-map-right" aria-label="农田列表与改名">
+                <div className="pfow-vlist-head">
+                  <strong>农田列表（{namedCompiledMap.fields.length} 块）</strong>
+                  <button
+                    type="button"
+                    className={`pfow-batch-btn${batchOpen ? ' is-active' : ''}`}
+                    disabled={namedCompiledMap.fields.length === 0}
+                    onClick={() => setBatchOpen((v) => !v)}
+                  >
+                    <Tags size={13} />
+                    批量改名
+                  </button>
+                </div>
+
+                {batchOpen && (
+                  <div className="pfow-batch-box">
+                    <button type="button" className="pfow-batch-preset" onClick={batchRenameByColumns}>
+                      按左右列自动命名（左侧·1 / 右侧·1）
+                    </button>
+                    <div className="pfow-batch-prefix">
+                      <input
+                        type="text"
+                        value={batchPrefix}
+                        maxLength={12}
+                        placeholder="输入前缀"
+                        onChange={(e) => setBatchPrefix(e.target.value)}
+                      />
+                      <button type="button" className="primary" onClick={batchRenameByPrefix}>
+                        应用
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {namedCompiledMap.fields.length === 0 ? (
+                  <div className="pfow-vlist-empty">在左侧画布涂抹或添加矩形农田</div>
+                ) : (
+                  <ul className="pfow-field-vlist">
+                    {namedCompiledMap.fields.map((f, idx) => {
+                      const focused = selectedFieldId === f.id;
+                      const editing = renamingId === f.id;
+                      return (
+                        <li key={f.id} className={focused ? 'is-focus' : undefined}>
+                          {editing ? (
+                            <input
+                              type="text"
+                              className="pfow-rename-input"
+                              autoFocus
+                              maxLength={24}
+                              value={renameDraft}
+                              onChange={(e) => setRenameDraft(e.target.value)}
+                              onBlur={() => applyRename(f.id, idx, renameDraft)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  applyRename(f.id, idx, renameDraft);
+                                } else if (e.key === 'Escape') {
+                                  setRenamingId(null);
+                                }
+                              }}
+                            />
+                          ) : (
+                            <button
+                              type="button"
+                              className="pfow-vitem-main"
+                              onClick={() => focusFieldOnCanvas(f.id)}
+                              onDoubleClick={() => {
+                                setRenamingId(f.id);
+                                setRenameDraft(f.name);
+                              }}
+                              title="点击高亮对应田块，双击可改名"
+                            >
+                              <span className="pfow-vitem-no">{idx + 1}</span>
+                              <span className="pfow-vitem-name">{f.name}</span>
+                              <small>{f.w}×{f.h}</small>
+                            </button>
+                          )}
+                          {!editing && (
+                            <button
+                              type="button"
+                              className="pfow-vitem-icon"
+                              aria-label={`修改 ${f.name} 名称`}
+                              title="改名"
+                              onClick={() => {
+                                setSelectedFieldId(f.id);
+                                setRenamingId(f.id);
+                                setRenameDraft(f.name);
+                              }}
+                            >
+                              <Pencil size={12} />
+                            </button>
+                          )}
+                          {mapMode === 'preset' && namedCompiledMap.fields.length > 1 && !editing && (
+                            <button
+                              type="button"
+                              className="pfow-vitem-icon is-del"
+                              aria-label={`移除 ${f.name}`}
+                              title="移除"
+                              onClick={() => {
+                                const target = rectList[idx];
+                                if (target) setRectList((prev) => prev.filter((x) => x.id !== target.id));
+                              }}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </aside>
+            </div>
 
             <footer className="pfow-foot">
               <button type="button" className="pfow-back" onClick={() => navigate(1)}>
@@ -1377,12 +1785,12 @@ export function OnboardingWizard({ s, notify, onFinish, busy, onClose }: Onboard
                 上一步
               </button>
               <div className="pfow-foot-info">
-                识别到 <strong>{compiledMap.fields.length}</strong> 块农田 · 共 <strong>{netFieldCells}</strong> 格
+                识别到 <strong>{namedCompiledMap.fields.length}</strong> 块农田 · 共 <strong>{netFieldCells}</strong> 格
               </div>
               <button
                 type="button"
                 className="primary pfow-cta"
-                disabled={compiledMap.fields.length === 0}
+                disabled={namedCompiledMap.fields.length === 0}
                 onClick={() => navigate(3)}
               >
                 下一步：选阵型
@@ -1399,11 +1807,13 @@ export function OnboardingWizard({ s, notify, onFinish, busy, onClose }: Onboard
               <span className="pfow-muted">进入【问田】后随时可以切换</span>
             </div>
 
-            <FormationPicker
-              value={formation}
-              variant="grid"
-              onChange={setFormation}
-            />
+            <div className="pfow-step3-body">
+              <FormationPicker
+                value={formation}
+                variant="grid"
+                onChange={setFormation}
+              />
+            </div>
 
             <footer className="pfow-foot">
               <button type="button" className="pfow-back" onClick={() => navigate(2)}>
@@ -1411,7 +1821,7 @@ export function OnboardingWizard({ s, notify, onFinish, busy, onClose }: Onboard
                 上一步
               </button>
               <div className="pfow-foot-info">
-                <strong>{stockTotals.movable}</strong> 株可种花 · <strong>{compiledMap.fields.length}</strong> 块农田（
+                <strong>{stockTotals.movable}</strong> 株可种花 · <strong>{namedCompiledMap.fields.length}</strong> 块农田（
                 {netFieldCells} 格）· 阵型：<strong>{formationCardOf(formation).shortName}</strong>
               </div>
               <button

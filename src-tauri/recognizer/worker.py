@@ -236,11 +236,25 @@ def crop_client_from_frame(
     return frame[y0:y1, x0:x1].copy()
 
 
-def _capture_window_wgc(hwnd, client_width: int, client_height: int) -> np.ndarray:
-    """Capture one fresh frame of a specific window using Windows Graphics Capture."""
-    if WindowsCapture is None:
-        raise RuntimeError("windows-capture is not installed")
-    capture = WindowsCapture(window_hwnd=int(hwnd), cursor_capture=False, draw_border=False)
+_WGC_OPTION_CANDIDATES: tuple[tuple[bool | None, bool | None], ...] = (
+    (False, False),  # Win11 (20348+): hide cursor and capture border
+    (False, None),   # Win10 2004-22H2 (19041+): hide cursor, OS default border
+    (None, None),    # Win10 1903-1909 (18362+): OS default cursor and border
+)
+_wgc_option_index = 0
+
+
+def _is_wgc_option_unsupported(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "not supported" in msg and ("border" in msg or "cursor" in msg)
+
+
+def _grab_wgc_frame(hwnd: int, cursor_capture: bool | None, draw_border: bool | None) -> np.ndarray:
+    capture = WindowsCapture(
+        window_hwnd=int(hwnd),
+        cursor_capture=cursor_capture,
+        draw_border=draw_border,
+    )
     done = threading.Event()
     holder: dict[str, object] = {}
 
@@ -267,11 +281,33 @@ def _capture_window_wgc(hwnd, client_width: int, client_height: int) -> np.ndarr
     try:
         control.wait()
     except Exception:
-        pass
+        if "bgr" not in holder:
+            raise
     if "bgr" not in holder:
         raise RuntimeError("WGC window closed before a frame arrived")
     frame = holder["bgr"]
     assert isinstance(frame, np.ndarray)
+    return frame
+
+
+def _capture_window_wgc(hwnd, client_width: int, client_height: int) -> np.ndarray:
+    """Capture one fresh frame of a specific window using Windows Graphics Capture."""
+    global _wgc_option_index
+    if WindowsCapture is None:
+        raise RuntimeError("windows-capture is not installed")
+    frame: np.ndarray | None = None
+    for idx in range(_wgc_option_index, len(_WGC_OPTION_CANDIDATES)):
+        cursor_capture, draw_border = _WGC_OPTION_CANDIDATES[idx]
+        try:
+            frame = _grab_wgc_frame(int(hwnd), cursor_capture, draw_border)
+            _wgc_option_index = idx
+            break
+        except Exception as exc:
+            if _is_wgc_option_unsupported(exc) and idx + 1 < len(_WGC_OPTION_CANDIDATES):
+                _wgc_option_index = idx + 1
+                continue
+            raise
+    assert frame is not None
     origin = POINT(0, 0)
     if not user32.ClientToScreen(hwnd, ctypes.byref(origin)):
         raise OSError("ClientToScreen failed")
@@ -360,6 +396,12 @@ def capture_flower_client_area(expected_hwnd: int) -> tuple[np.ndarray, float, f
         if frame is None or frame.size == 0:
             raise ValueError("空帧")
     except Exception as exc:
+        print(f"[capture] {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        if "graphics capture api is not supported" in str(exc).lower():
+            raise ScanError(
+                "capture_failed",
+                "当前 Windows 版本不支持窗口捕获（需要 Windows 10 1903 及以上版本）。",
+            ) from exc
         raise ScanError("capture_failed", "无法捕获游戏窗口，请检查系统窗口捕获权限，切换为窗口或无边框模式后重试。") from exc
     if user32.GetForegroundWindow() != hwnd or not _is_game_title(_foreground_title(hwnd)):
         raise ScanError("not_game", "游戏窗口已切换，本页未计入。请切回游戏重试。")

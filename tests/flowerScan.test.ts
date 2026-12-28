@@ -89,6 +89,15 @@ describe('worker 事件和页面校验', () => {
     expect(parseWorkerEvent({ event: 'unknown' })).toBeNull();
     expect(parseWorkerEvent({ event: 'error', code: 1 })).toBeNull();
   });
+  it('拒绝空页、越界进度及单页端点矛盾', () => {
+    const valid = { left: 0, right: 1280, singlePage: true };
+    for (const progress of [{ ...valid, right: 9999 }, { ...valid, left: 300, right: 400 },
+      { ...valid, atRight: false }, { ...valid, width: 1920 }, { left: 20.1, right: 500 },
+      { left: 100, right: 100 }, { left: 300, right: 400, atLeft: true }]) {
+      expect(parseWorkerEvent({ event: 'page', page: { progress, cards: [card(A, 'bud', 1)], unidentified: 0 } })).toBeNull();
+    }
+    expect(parseScanPage({ progress: valid, cards: [], unidentified: 0 })).toBeNull();
+  });
 });
 
 describe('模式一会话：从左到右的手动翻页', () => {

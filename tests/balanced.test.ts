@@ -1,3 +1,4 @@
+import { inspectGarden } from '../src/inspection';
 import { describe, expect, it } from 'vitest';
 import { fresh } from '../src/data';
 import type { Field, Garden, Policy, Stage } from '../src/model';
@@ -284,7 +285,7 @@ describe('均衡繁育算法', () => {
     expect(confirmed.plans).toEqual([]);
   });
 
-  it('每日建议保留现有成熟组，只在预算内局部调整，且新增/移动落点保持奇数行', () => {
+  it('每日建议保留现有成熟组，优先局部调整，且新增/移动落点保持奇数行', () => {
     const g = typicalGarden();
     g.fields[0] = { ...g.fields[0]!, policy: policy(['百合']) };
     g.album = ['白百合', '黄百合', '灿黄百合', '青百合', '紫霞百合'];
@@ -307,7 +308,7 @@ describe('均衡繁育算法', () => {
     const recommended = plans[0]!;
     expect(recommended.phase).toBe('daily');
     const moves = recommended.steps.filter((step) => step.kind === 'move' || step.kind === 'remove').length;
-    expect(moves).toBeLessThanOrEqual(g.budget ?? Infinity);
+    expect(inspectGarden(g, recommended).metrics.moves).toBe(moves);
     expect(recommended.steps.length).toBeLessThanOrEqual(8);
     expect(recommended.groups.some((x) => x.child === '紫霞百合')).toBe(true);
     expect(recommended.groups.some((x) => x.child === '黑绒百合')).toBe(true);

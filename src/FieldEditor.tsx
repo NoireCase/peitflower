@@ -122,11 +122,38 @@ export type FieldEditorProps = Props & {
   categories?: Record<string, string>;
   regionOpen?: boolean;
   onRegionClose?: () => void;
+  onFocusField?: (fieldId: string) => void;
+  editToolsOpen?: boolean;
+  onCloseEditTools?: () => void;
+  onCameraInteract?: (kind: 'pan' | 'zoom') => void;
 };
-export function FieldEditor({ s, update, notify, pos, select, view, only, borders, categories, regionOpen = false, onRegionClose }: FieldEditorProps) {
+export function FieldEditor({
+  s,
+  update,
+  notify,
+  pos,
+  select,
+  view,
+  only,
+  borders,
+  categories,
+  regionOpen = false,
+  onRegionClose,
+  onFocusField,
+  editToolsOpen = false,
+  onCloseEditTools,
+  onCameraInteract,
+}: FieldEditorProps) {
   const editable = view === 'actual', g = s.garden, fields = g.fields;
   const [tool, setTool] = useState<Tool>('inspect');
   const [editOpen, setEditOpen] = useState(false);
+
+  useEffect(() => {
+    if (!editToolsOpen) {
+      setTool('inspect');
+      setEditOpen(false);
+    }
+  }, [editToolsOpen]);
   const [flowerId, setFlowerId] = useState<string>(() => initialFlower(s.garden.stock));
   const [stageSel, setStageSel] = useState<Stage>('plant');
   const [undoStack, setUndoStack] = useState<HistoryState[]>([]);
@@ -397,7 +424,7 @@ export function FieldEditor({ s, update, notify, pos, select, view, only, border
   const primaryTools = TOOLS.filter(({ id }) => PRIMARY_TOOL_IDS.includes(id));
   return (
     <section className="pfe-root">
-      {editable && (
+      {editable && editToolsOpen && (
         <div className="pfe-toolbar">
           <div className="pfe-tools" role="toolbar" aria-label="花田工具">
             {primaryTools.map(({ id, label, hint, Icon }) => (
@@ -485,11 +512,18 @@ export function FieldEditor({ s, update, notify, pos, select, view, only, border
               </div>
             </div>
           )}
+          {onCloseEditTools && (
+            <button type="button" className="pfe-btn" style={{ marginLeft: 'auto' }} onClick={onCloseEditTools}>
+              <X size={13} aria-hidden />
+              <span>完成编辑</span>
+            </button>
+          )}
         </div>
       )}
       <Board g={s.garden} plan={s.plans[s.selected]} view={view} only={only} pos={pos} borders={borders} categories={categories}
         groups={view === 'actual' ? currentGroups(s.garden) : (s.plans[s.selected]?.groups ?? [])}
-        onCells={handleCells} onMove={handleMove} tool={view === 'actual' ? tool : 'inspect'} />
+        onCells={handleCells} onMove={handleMove} tool={view === 'actual' && editToolsOpen ? tool : 'inspect'}
+        onFocusField={onFocusField} onCameraInteract={onCameraInteract} />
       {regionOpen && (
         <div className="pfe-drawer-backdrop" onClick={onRegionClose}>
           <aside className="pfe-drawer" role="dialog" aria-modal="true" aria-label="区域管理" onClick={e => e.stopPropagation()}>
