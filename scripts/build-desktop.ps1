@@ -92,12 +92,14 @@ foreach ($required in @($builtExe, $loader, $setup)) {
     }
 }
 
-$releaseDir = Join-Path $root 'release'
-$portableDir = Join-Path $releaseDir 'portable\Peitflower'
-if (Test-Path -LiteralPath $portableDir) {
-    Remove-Item -LiteralPath $portableDir -Recurse -Force
+$releaseDir = Join-Path $root "release\v$version"
+$stagingRoot = Join-Path $root 'release\_staging'
+$portableDir = Join-Path $stagingRoot 'Peitflower'
+$unpackedDir = Join-Path $releaseDir "Peitflower_$($version)_x64"
+if (Test-Path -LiteralPath $stagingRoot) {
+    Remove-Item -LiteralPath $stagingRoot -Recurse -Force
 }
-New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+New-Item -ItemType Directory -Force -Path $releaseDir, $portableDir | Out-Null
 Copy-Item -LiteralPath $setup -Destination (Join-Path $releaseDir $setupName) -Force
 Copy-Item -LiteralPath $builtExe -Destination (Join-Path $portableDir 'Peitflower.exe') -Force
 Copy-Item -LiteralPath $loader -Destination (Join-Path $portableDir 'WebView2Loader.dll') -Force
@@ -118,6 +120,12 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
     $true
 )
 
+if (Test-Path -LiteralPath $unpackedDir) {
+    Remove-Item -LiteralPath $unpackedDir -Recurse -Force
+}
+Copy-Item -LiteralPath $portableDir -Destination $unpackedDir -Recurse -Force
+Remove-Item -LiteralPath $stagingRoot -Recurse -Force
+
 $sums = @(
     (Join-Path $releaseDir $setupName),
     $portableZip
@@ -129,3 +137,4 @@ $sums | Set-Content -LiteralPath (Join-Path $releaseDir 'SHA256SUMS.txt') -Encod
 
 Write-Host "Installer: $(Join-Path $releaseDir $setupName)"
 Write-Host "Portable zip: $portableZip"
+Write-Host "Unpacked dir: $unpackedDir"
