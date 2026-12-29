@@ -45,7 +45,7 @@ export type FormationScore = {
   futureActiveParents: number;
   /** 兼容展示用的独立配对下界（保守估算）。 */
   rowBonus: number;
-  /** 基于单日触发率 p=0.20 与出苗位竞争的期望产出（Σ_s (1 - exp(-hazard[s]))）。 */
+  /** 基于单向判定触发率 p=0.05（每对无向亲本等价 0.10）与出苗位竞争的期望产出（Σ_s (1 - exp(-hazard[s]))）。 */
   expectedYield: number;
 };
 
@@ -73,6 +73,8 @@ const DIAG_DIRS: ReadonlyArray<readonly [number, number]> = [
 ];
 
 const ALL_DIRS: ReadonlyArray<readonly [number, number]> = [...ORTH_DIRS, ...DIAG_DIRS];
+/** 统一单向判定触发概率（内外评分共用；每对无向亲本从双亲各计 1 次，等价 0.10，避免过早饱和或过度保守）。 */
+const SPAWN_RATE = 0.05;
 
 function coordKey(x: number, y: number): string {
   return `${x},${y}`;
@@ -323,7 +325,6 @@ export function evaluateSubGridLayout(
   const futureUnlockedAll = new Set<string>();
   const futureTerminalAll = new Set<string>();
   const spawnSpaces = new Set<number>();
-  const SPAWN_RATE = 0.2;
   const stride = w + 2;
   const hazard = new Map<number, number>();
 
@@ -788,13 +789,15 @@ type FastCtx = {
 function encodeEvalPairGrid(
   grid: Int8Array,
   ctx: FastCtx,
-): { targetPairs: number; byproductPairs: number; active: number; blockedCount: number; spawnCount: number } {
+): { targetPairs: number; byproductPairs: number; active: number; blockedCount: number; spawnCount: number; expectedYield: number } {
   const { w, h, openGrass, blocked, pairRel, targetRel } = ctx;
   let targetPairs = 0;
   let byproductPairs = 0;
   let active = 0;
   let blockedCount = 0;
   const spawns = new Set<number>();
+  const stride = w + 2;
+  const hazard = new Float64Array(stride * (h + 2));
 
   const isEmpty = (c: number, r: number): boolean => {
     if (c < 0 || c >= w || r < 0 || r >= h) return openGrass;
@@ -809,27 +812,30 @@ function encodeEvalPairGrid(
       if (v <= 0) continue;
 
       let hasOrth = false;
-      let hasAny = false;
+      const spawnKeys: number[] = [];
       for (const [dc, dr] of ORTH_DIRS) {
-        if (isEmpty(c + dc, r + dr)) {
+        const nc = c + dc;
+        const nrr = r + dr;
+        if (isEmpty(nc, nrr)) {
           hasOrth = true;
-          hasAny = true;
+          spawnKeys.push((nrr + 1) * stride + (nc + 1));
         }
       }
       if (!hasOrth) {
         for (const [dc, dr] of DIAG_DIRS) {
-          if (isEmpty(c + dc, r + dr)) {
-            hasAny = true;
-            break;
+          const nc = c + dc;
+          const nrr = r + dr;
+          if (isEmpty(nc, nrr)) {
+            spawnKeys.push((nrr + 1) * stride + (nc + 1));
           }
         }
       }
+      const hasAny = spawnKeys.length > 0;
 
       let matched = 0;
+      let targetMatched = 0;
       for (const [dc, dr] of ALL_DIRS) {
         const nc = c + dc;
-        const nr = r * w + dr * w + c;
-        void nr;
         const nrr = r + dr;
         if (nc < 0 || nc >= w || nrr < 0 || nrr >= h) continue;
         const u = grid[nrr * w + nc]!;
@@ -838,14 +844,22 @@ function encodeEvalPairGrid(
         if (!pairRel[rel]) continue;
         matched += 1;
         if (hasAny) {
-          if (targetRel[rel]) targetPairs += 1;
-          else byproductPairs += 1;
+          if (targetRel[rel]) {
+            targetPairs += 1;
+            targetMatched += 1;
+          } else {
+            byproductPairs += 1;
+          }
         }
       }
 
       if (matched > 0) {
         if (hasAny) {
           active += 1;
+          if (targetMatched > 0) {
+            const share = (SPAWN_RATE * targetMatched) / spawnKeys.length;
+            for (const sk of spawnKeys) hazard[sk] = (hazard[sk] ?? 0) + share;
+          }
           const dirs = hasOrth ? ORTH_DIRS : DIAG_DIRS;
           for (const [dc, dr] of dirs) {
             const nc = c + dc;
@@ -861,7 +875,12 @@ function encodeEvalPairGrid(
       }
     }
   }
-  return { targetPairs, byproductPairs, active, blockedCount, spawnCount: spawns.size };
+  let expectedYield = 0;
+  for (let i = 0; i < hazard.length; i += 1) {
+    const hv = hazard[i]!;
+    if (hv > 0) expectedYield += 1 - Math.exp(-hv);
+  }
+  return { targetPairs, byproductPairs, active, blockedCount, spawnCount: spawns.size, expectedYield };
 }
 
 function betterFastScore(
@@ -870,8 +889,11 @@ function betterFastScore(
 ): boolean {
   if (a.byproductPairs !== b.byproductPairs) return a.byproductPairs < b.byproductPairs;
   if (a.blockedCount !== b.blockedCount) return a.blockedCount < b.blockedCount;
-  if (a.targetPairs !== b.targetPairs) return a.targetPairs > b.targetPairs;
+  const ya = Math.round(a.expectedYield * 10);
+  const yb = Math.round(b.expectedYield * 10);
+  if (ya !== yb) return ya > yb;
   if (a.active !== b.active) return a.active > b.active;
+  if (a.targetPairs !== b.targetPairs) return a.targetPairs > b.targetPairs;
   return a.spawnCount > b.spawnCount;
 }
 
@@ -917,9 +939,9 @@ function solveSingleRecipeGrid(
   let effMaxB = self ? 0 : Math.min(maxB, total);
   if (!self && effMaxA > 0 && effMaxB > 0) {
     if (effMaxA > effMaxB) {
-      effMaxA = Math.min(effMaxA, Math.max(effMaxB * 2 + 2, Math.ceil(effMaxB * 2.5)));
+      effMaxA = Math.min(effMaxA, Math.max(effMaxB * 6, Math.ceil(effMaxB * 2.5)));
     } else if (effMaxB > effMaxA) {
-      effMaxB = Math.min(effMaxB, Math.max(effMaxA * 2 + 2, Math.ceil(effMaxA * 2.5)));
+      effMaxB = Math.min(effMaxB, Math.max(effMaxA * 6, Math.ceil(effMaxA * 2.5)));
     }
   }
   const effBudget = effMaxA + effMaxB;
@@ -1118,8 +1140,8 @@ function solveSingleRecipeGrid(
       candidates.push(makeLattice((r, c) => (r + c) % 2 === 0, (r) => (r % 2 === 0 ? 1 : 2)));
     }
 
-    // 5) 配比悬殊时：稀缺色居中 3×3 包围阵。
-    if (!self && Math.max(effMaxA, effMaxB) >= 4 * Math.min(effMaxA, effMaxB)) {
+    // 5) 配比悬殊时：稀缺色居中 3×3 星形包围阵（留 2 格正交出苗位，其余 6 格填常见亲本）。
+    if (!self && Math.max(effMaxA, effMaxB) >= 2 * Math.min(effMaxA, effMaxB)) {
       candidates.push(
         makeLattice(
           (r, c) => r % 2 === 0 && (r + c) % 4 >= 2,
@@ -1132,6 +1154,61 @@ function solveSingleRecipeGrid(
           (_, c) => (c % 2 === 0 ? scarceVal : abundVal),
         ),
       );
+      if (w >= 3 && h >= 3) {
+        const makeStarCluster = (verticalSpawns: boolean): Int8Array => {
+          const g = new Int8Array(total);
+          const sMax = scarceVal === 1 ? effMaxA : effMaxB;
+          const aMax = abundVal === 1 ? effMaxA : effMaxB;
+          let usedS = 0;
+          let usedA = 0;
+          const centers: number[] = [];
+          const stepR = verticalSpawns ? 3 : 2;
+          const stepC = verticalSpawns ? 2 : 3;
+          for (let r = 1; r < h - 1 && usedS < sMax; r += stepR) {
+            for (let c = 1; c < w - 1 && usedS < sMax; c += stepC) {
+              const idx = r * w + c;
+              if (blocked[idx]) continue;
+              g[idx] = scarceVal;
+              usedS += 1;
+              centers.push(idx);
+            }
+          }
+          // 每个中心留 2 格正交空位（上下或左右），其余 6 格填常见亲本
+          const reservedSpawns = new Set<number>();
+          for (const idx of centers) {
+            const cr = Math.floor(idx / w);
+            const cc = idx % w;
+            const spawnOffsets = verticalSpawns
+              ? [[0, -1], [0, 1]] as const
+              : [[-1, 0], [1, 0]] as const;
+            for (const [dc, dr] of spawnOffsets) {
+              const nr = cr + dr;
+              const nc = cc + dc;
+              if (nr >= 0 && nr < h && nc >= 0 && nc < w) {
+                const sIdx = nr * w + nc;
+                if (!blocked[sIdx] && g[sIdx] === 0) reservedSpawns.add(sIdx);
+              }
+            }
+          }
+          for (const idx of centers) {
+            const cr = Math.floor(idx / w);
+            const cc = idx % w;
+            for (const [dc, dr] of ALL_DIRS) {
+              if (usedA >= aMax) break;
+              const nr = cr + dr;
+              const nc = cc + dc;
+              if (nr < 0 || nr >= h || nc < 0 || nc >= w) continue;
+              const nIdx = nr * w + nc;
+              if (blocked[nIdx] || g[nIdx] !== 0 || reservedSpawns.has(nIdx)) continue;
+              g[nIdx] = abundVal;
+              usedA += 1;
+            }
+          }
+          return g;
+        };
+        candidates.push(makeStarCluster(true));
+        candidates.push(makeStarCluster(false));
+      }
     }
 
     // 6) 极小/不规则地块贪心中心生长起点（仅限 <= 25 格，避免大田聚出菱形孤岛）。
@@ -1209,6 +1286,7 @@ function solveSingleRecipeGrid(
       if (sc.byproductPairs > bestScore.byproductPairs || sc.blockedCount > bestScore.blockedCount) continue;
       if (sc.active < bestScore.active) continue;
       if (sc.targetPairs < Math.ceil(bestScore.targetPairs * 0.95)) continue;
+      if (sc.expectedYield < bestScore.expectedYield * 0.96) continue;
       if (!bestRegScore || betterFastScore(sc, bestRegScore)) {
         bestRegIdx = i;
         bestRegScore = sc;
@@ -1506,13 +1584,13 @@ export function allocateRecipeStocks(
       const freeA = stockTotal(sim, r.a);
       const freeB = stockTotal(sim, r.b);
       if (freeA > 0) {
-        const capA = Math.max(pairs * 2 + 2, Math.ceil(pairs * 2.5));
+        const capA = Math.max(pairs * 6, Math.ceil(pairs * 2.5));
         const extraA = Math.min(freeA, Math.max(0, capA - pairs));
         maxA += extraA;
         deductOne(r.a, extraA);
       }
       if (freeB > 0) {
-        const capB = Math.max(pairs * 2 + 2, Math.ceil(pairs * 2.5));
+        const capB = Math.max(pairs * 6, Math.ceil(pairs * 2.5));
         const extraB = Math.min(freeB, Math.max(0, capB - pairs));
         maxB += extraB;
         deductOne(r.b, extraB);
@@ -1521,6 +1599,72 @@ export function allocateRecipeStocks(
     }
   }
   return out;
+}
+
+/**
+ * 模拟 inspection.ts 的 currentGroups() 保守互斥匹配：
+ * 按 rankedRecipes 优先级顺序贪心匹配成熟亲本对与田内空生花位（每株亲本与生花位最多用一次），
+ * 返回去重未解锁后代数与互斥总组数。
+ */
+function countDisjointUnlocked(
+  grid: SubGrid,
+  cells: (Plant | null)[],
+  rankedRecipes: readonly Recipe[],
+  album: ReadonlySet<string>,
+): { unlocked: number; groups: number } {
+  const { w, h, blocked } = grid;
+  const total = w * h;
+  const usedParent = new Uint8Array(total);
+  const usedSpace = new Uint8Array(total);
+  const unlockedSet = new Set<string>();
+  let groups = 0;
+
+  const findSharedEmpty = (ra: number, ca: number, rb: number, cb: number): number => {
+    const r0 = Math.max(0, Math.min(ra, rb) - 1);
+    const r1 = Math.min(h - 1, Math.max(ra, rb) + 1);
+    const c0 = Math.max(0, Math.min(ca, cb) - 1);
+    const c1 = Math.min(w - 1, Math.max(ca, cb) + 1);
+    for (let r = r0; r <= r1; r += 1) {
+      for (let c = c0; c <= c1; c += 1) {
+        const s = r * w + c;
+        if (usedSpace[s] || blocked[s] || cells[s] !== null) continue;
+        if (Math.max(Math.abs(r - ra), Math.abs(c - ca)) <= 1 && Math.max(Math.abs(r - rb), Math.abs(c - cb)) <= 1) {
+          return s;
+        }
+      }
+    }
+    return -1;
+  };
+
+  for (const r of rankedRecipes) {
+    const self = r.a === r.b;
+    for (let idxA = 0; idxA < total; idxA += 1) {
+      if (usedParent[idxA]) continue;
+      const pa = cells[idxA];
+      if (!pa || pa.stage !== 'plant' || pa.id !== r.a) continue;
+      const ra = Math.floor(idxA / w);
+      const ca = idxA % w;
+      for (const [dc, dr] of ALL_DIRS) {
+        const nc = ca + dc;
+        const nr = ra + dr;
+        if (nc < 0 || nc >= w || nr < 0 || nr >= h) continue;
+        const idxB = nr * w + nc;
+        if (idxB === idxA || usedParent[idxB]) continue;
+        if (self && idxB < idxA) continue;
+        const pb = cells[idxB];
+        if (!pb || pb.stage !== 'plant' || pb.id !== r.b) continue;
+        const sp = findSharedEmpty(ra, ca, nr, nc);
+        if (sp < 0) continue;
+        usedParent[idxA] = 1;
+        usedParent[idxB] = 1;
+        usedSpace[sp] = 1;
+        groups += 1;
+        if (!album.has(r.child)) unlockedSet.add(r.child);
+        break;
+      }
+    }
+  }
+  return { unlocked: unlockedSet.size, groups };
 }
 
 /** 为单一子网格求解二维阵型（channels / checker / dense），多配方时自动切分连续子块。 */
@@ -1681,7 +1825,7 @@ function solve2DCells(
         if (na <= 0 || nb <= 0) return 0;
         const sc = Math.min(na, nb);
         const ab = Math.max(na, nb);
-        return sc + Math.min(ab, Math.max(sc * 2 + 2, Math.ceil(sc * 2.5)));
+        return sc + Math.min(ab, Math.max(sc * 6, Math.ceil(sc * 2.5)));
       })();
       if (effMax < 2) continue;
       let wantW = Math.max(2, Math.ceil(effMax / Math.max(1, shelfH * density)));
@@ -1739,6 +1883,223 @@ function solve2DCells(
     tryAxis('h', 0);
     tryAxis('v', 0);
   }
+  // 共享亲本无冲突联合混排候选（仅限高优未解锁/前置配方，绝不混入已毕业低优配方抢锁）。
+  const trySharedHubMix = (): void => {
+    const highPriority = active.filter(
+      (item) => !album.has(item.recipe.child) || prereqs.has(item.recipe.child),
+    );
+    if (highPriority.length < 2) return;
+    const pairMap = buildPairMap(rankedRecipes);
+    const hubIds = new Set<string>();
+    for (const item of highPriority) {
+      if (item.recipe.a === item.recipe.b) continue;
+      hubIds.add(item.recipe.a);
+      hubIds.add(item.recipe.b);
+    }
+    const isConflictFree = (ids: readonly string[], targets: ReadonlySet<string>): boolean => {
+      for (let i = 0; i < ids.length; i += 1) {
+        for (let j = i; j < ids.length; j += 1) {
+          const produced = pairMap.get(`${ids[i]}\u0000${ids[j]}`);
+          if (!produced) continue;
+          for (const ch of produced) {
+            if (!targets.has(ch)) return false;
+          }
+        }
+      }
+      return true;
+    };
+
+    for (const hubId of hubIds) {
+      const hubItems = highPriority.filter(
+        (it) => it.recipe.a !== it.recipe.b && (it.recipe.a === hubId || it.recipe.b === hubId),
+      );
+      if (hubItems.length < 2) continue;
+
+      const chosen: Array<{ item: AllocatedRecipe; sat: string }> = [];
+      const satSet = new Set<string>();
+      const targetChildren = new Set<string>();
+      for (const item of hubItems) {
+        const sat = item.recipe.a === hubId ? item.recipe.b : item.recipe.a;
+        if (satSet.has(sat)) continue;
+        const nextIds = [hubId, ...satSet, sat];
+        const nextTargets = new Set<string>([...targetChildren, item.recipe.child]);
+        if (!isConflictFree(nextIds, nextTargets)) continue;
+        chosen.push({ item, sat });
+        satSet.add(sat);
+        targetChildren.add(item.recipe.child);
+      }
+      if (chosen.length < 2) continue;
+
+      // 若仍有非联合的高优/活跃配方未纳入，拒绝丢弃它们（保留分块方案的完整覆盖）
+      const chosenKeys = new Set(chosen.map((c) => recipeKeyOf(c.item.recipe)));
+      if (highPriority.some((it) => !chosenKeys.has(recipeKeyOf(it.recipe)))) continue;
+
+      // 确保共享枢纽至少有足够成熟株分别支撑每条联合配方（避免保守互斥 currentGroups 漏计未解锁目标）
+      const hubMature = stockInput.get(hubId)?.plant ?? 0;
+      const hubMax = stockTotal(stockInput, hubId);
+      const satTotal = chosen.reduce((sum, entry) => sum + stockTotal(stockInput, entry.sat), 0);
+      if (hubMax < chosen.length || hubMature < chosen.length || satTotal < 2) continue;
+
+      const virtualRecipe: Recipe = {
+        a: hubId,
+        b: '__SHARED_SAT__',
+        child: '__SHARED_TARGET__',
+        enabled: true,
+        status: 'custom',
+        source: '',
+        probability: null,
+        note: '',
+      };
+      const encoded = solveSingleRecipeGrid(grid, formation, virtualRecipe, hubMax, satTotal, [virtualRecipe]);
+      const stock = cloneStockMap(stockInput);
+      const cells = new Array<Plant | null>(w * h).fill(null);
+
+      // 先按列优先排序共享枢纽格，并切成 chosen.length 个连续区段（确保每条配方至少拥有 1 格成熟 hub 位）
+      const hubCells: number[] = [];
+      const satCells: number[] = [];
+      for (let i = 0; i < w * h; i += 1) {
+        if (encoded[i] === 1) hubCells.push(i);
+        else if (encoded[i] === 2) satCells.push(i);
+      }
+      if (hubCells.length < chosen.length) continue;
+      hubCells.sort((a, b) => ((a % w) * h + Math.floor(a / w)) - ((b % w) * h + Math.floor(b / w)));
+
+      const segSizes = new Array<number>(chosen.length).fill(1);
+      let remHub = hubCells.length - chosen.length;
+      if (remHub > 0) {
+        const totalPairs = chosen.reduce((sum, entry) => sum + Math.max(1, entry.item.pairs), 0);
+        for (let s = 0; s < chosen.length && remHub > 0; s += 1) {
+          const share = Math.min(remHub, Math.floor((remHub * Math.max(1, chosen[s]!.item.pairs)) / totalPairs));
+          segSizes[s] = segSizes[s]! + share;
+          remHub -= share;
+        }
+        let sIdx = 0;
+        while (remHub > 0) {
+          segSizes[sIdx] = segSizes[sIdx]! + 1;
+          remHub -= 1;
+          sIdx = (sIdx + 1) % chosen.length;
+        }
+      }
+
+      const hubOwner = new Map<number, number>();
+      const segHubCells: number[][] = [];
+      let hOff = 0;
+      for (let s = 0; s < chosen.length; s += 1) {
+        const len = segSizes[s]!;
+        const slice = hubCells.slice(hOff, hOff + len);
+        segHubCells.push(slice);
+        for (const idx of slice) hubOwner.set(idx, s);
+        hOff += len;
+      }
+
+      // Pass 1：先给每个区段的首个 hub 格分配成熟株；Pass 2：再铺满其余 hub 格（成熟优先，其次花苞）
+      for (let s = 0; s < chosen.length; s += 1) {
+        const anchor = segHubCells[s]![0]!;
+        const st = takeStage(stock, hubId, true);
+        if (!st) break;
+        cells[anchor] = { id: hubId, stage: st };
+      }
+      for (const idx of hubCells) {
+        if (cells[idx]) continue;
+        const st = takeStage(stock, hubId, true);
+        if (!st) break;
+        cells[idx] = { id: hubId, stage: st };
+      }
+
+      // 统计每个卫星位邻接各区段 hub 格的数量（总邻接与成熟邻接）
+      const satInfo = satCells.map((idx) => {
+        const r = Math.floor(idx / w);
+        const c = idx % w;
+        const adjBySeg = new Array<number>(chosen.length).fill(0);
+        const matureAdjBySeg = new Array<number>(chosen.length).fill(0);
+        let totalHubAdj = 0;
+        for (const [dc, dr] of ALL_DIRS) {
+          const nc = c + dc;
+          const nr = r + dr;
+          if (nc < 0 || nc >= w || nr < 0 || nr >= h) continue;
+          const nIdx = nr * w + nc;
+          const pl = cells[nIdx];
+          if (!pl || pl.id !== hubId) continue;
+          const owner = hubOwner.get(nIdx);
+          if (owner === undefined) continue;
+          adjBySeg[owner] = adjBySeg[owner]! + 1;
+          if (pl.stage === 'plant') matureAdjBySeg[owner] = matureAdjBySeg[owner]! + 1;
+          totalHubAdj += 1;
+        }
+        let touchedSegs = 0;
+        for (let s = 0; s < chosen.length; s += 1) {
+          if (adjBySeg[s]! > 0) touchedSegs += 1;
+        }
+        return { idx, adjBySeg, matureAdjBySeg, totalHubAdj, touchedSegs };
+      });
+
+      const usedSat = new Set<number>();
+      // Pass 1：每个区段优先抢占仅邻接本区段成熟 hub 的卫星格，保证保守互斥 currentGroups 独立成组
+      for (let s = 0; s < chosen.length; s += 1) {
+        const satId = chosen[s]!.sat;
+        if (stockTotal(stock, satId) <= 0) continue;
+        const candidates = satInfo
+          .filter((info) => !usedSat.has(info.idx) && info.matureAdjBySeg[s]! > 0)
+          .sort(
+            (a, b) =>
+              (a.touchedSegs === 1 ? 0 : 1) - (b.touchedSegs === 1 ? 0 : 1) ||
+              b.matureAdjBySeg[s]! - a.matureAdjBySeg[s]! ||
+              b.adjBySeg[s]! - a.adjBySeg[s]! ||
+              a.idx - b.idx,
+          );
+        const pick = candidates[0];
+        if (!pick) continue;
+        const st = takeStage(stock, satId, true);
+        if (!st) continue;
+        cells[pick.idx] = { id: satId, stage: st };
+        usedSat.add(pick.idx);
+      }
+
+      // Pass 2：剩余卫星位按主归属区段铺开（交界位优先享受共享枢纽零副产物额外触发）
+      const remainingSat = satInfo
+        .filter((info) => !usedSat.has(info.idx) && info.totalHubAdj > 0)
+        .sort((a, b) => b.totalHubAdj - a.totalHubAdj || a.idx - b.idx);
+      for (const info of remainingSat) {
+        const segOrder = chosen
+          .map((_, s) => s)
+          .filter((s) => stockTotal(stock, chosen[s]!.sat) > 0)
+          .sort(
+            (a, b) =>
+              info.adjBySeg[b]! - info.adjBySeg[a]! ||
+              info.matureAdjBySeg[b]! - info.matureAdjBySeg[a]! ||
+              a - b,
+          );
+        const pickSeg = segOrder[0];
+        if (pickSeg === undefined) break;
+        const satId = chosen[pickSeg]!.sat;
+        const st = takeStage(stock, satId, true);
+        if (!st) continue;
+        cells[info.idx] = { id: satId, stage: st };
+        usedSat.add(info.idx);
+      }
+
+      const score = evaluateSubGridLayout(grid, cells, rankedRecipes, album, undefined, prereqs);
+      if (score.byproductPairs !== 0) continue;
+      if (bestCells && bestScore) {
+        const candDisjoint = countDisjointUnlocked(grid, cells, rankedRecipes, album);
+        const bestDisjoint = countDisjointUnlocked(grid, bestCells, rankedRecipes, album);
+        if (candDisjoint.unlocked < bestDisjoint.unlocked) continue;
+        if (candDisjoint.unlocked === bestDisjoint.unlocked && candDisjoint.groups < bestDisjoint.groups) continue;
+        if (candDisjoint.unlocked > bestDisjoint.unlocked || compareFormationScore(score, bestScore) > 0) {
+          bestScore = score;
+          bestCells = cells;
+          bestRem = stock;
+        }
+      } else {
+        bestScore = score;
+        bestCells = cells;
+        bestRem = stock;
+      }
+    }
+  };
+
+  trySharedHubMix();
+
   // 单一高优配方占满全块（极端田小花多时保底最优）。
   {
     const stock = cloneStockMap(stockInput);

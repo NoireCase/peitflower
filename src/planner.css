@@ -343,19 +343,6 @@
   gap: 6px;
 }
 
-.pfwt-step-list button {
-  width: 100%;
-  justify-content: flex-start;
-  flex-wrap: wrap;
-  gap: 5px;
-  padding: 8px 10px;
-  background: #EFECE0;
-  border-radius: 12px;
-  text-align: left;
-  font-size: 12px;
-  font-weight: 600;
-}
-
 .pfwt-act {
   padding: 1px 6px;
   border-radius: 999px;
@@ -718,26 +705,186 @@
 .pfwt-confirm-actions {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
 }
 
 .pfwt-dismiss-btn {
   flex: none;
-  min-height: 40px;
-  padding: 0 14px;
+  min-height: 36px;
+  padding: 0 13px;
   background: #E2DFD2;
   color: #5E594C;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 700;
   white-space: nowrap;
 }
 
-.pfwt-confirm-btn {
+.pfwt-undo-btn {
+  flex: none;
+  min-height: 36px;
+  padding: 0 12px;
+  background: #FBF1CE;
+  color: #6B4A0D;
+  font-size: 12.5px;
+  font-weight: 700;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.pfwt-confirm-all-link {
+  margin-left: auto;
+  min-height: 30px;
+  padding: 2px 2px;
+  background: transparent;
+  color: #7D7868;
+  font-size: 12px;
+  font-weight: 700;
+  border-radius: 0;
+  border-bottom: 1.5px dashed #948F7E;
+  box-shadow: none;
+  white-space: nowrap;
+}
+
+.pfwt-confirm-all-link:hover:not(:disabled) {
+  background: transparent;
+  color: #38352F;
+  border-bottom-color: #38352F;
+}
+
+.pfwt-gain-up {
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 800;
+  color: #3A5E1E;
+}
+
+.pfwt-gain-note {
+  margin: 0;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #3A5E1E;
+  background: #E8F4D8;
+  padding: 6px 9px;
+  border-radius: 10px;
+}
+
+.pfwt-step-card {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  padding: 8px 9px;
+  border-radius: 13px;
+  background: #EFECE0;
+  box-shadow: inset 0 0 0 1.5px transparent;
+}
+
+.pfwt-step-card.is-active {
+  background: #FFFDF4;
+  box-shadow: inset 0 0 0 2px #F0C654;
+}
+
+.pfwt-step-main {
   flex: 1 1 0;
-  min-height: 40px;
-  font-size: 13px;
+  min-width: 0;
+  padding: 0;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  text-align: left;
+}
+
+.pfwt-step-main:hover:not(:disabled) {
+  background: transparent;
+}
+
+.pfwt-step-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  color: #38352F;
+}
+
+.pfwt-step-bud {
+  margin-left: 4px;
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 800;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: #F0C654;
+  color: #38352F;
+}
+
+.pfwt-step-ops {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 4px;
+}
+
+.pfwt-step-jump {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.pfwt-step-jump button {
+  min-height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #E2DFD2;
+  color: #4A463B;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.pfwt-step-confirm {
+  min-height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  background: #F0C654;
+  color: #38352F;
+  font-size: 12px;
   font-weight: 800;
   white-space: nowrap;
+}
+
+.pfwt-step-confirm:hover:not(:disabled) {
+  background: #F4CE66;
+}
+
+.pfwt-block-pull {
+  font-size: 11px;
+  font-weight: 700;
+  color: #8A5D12;
+  background: #FBF1CE;
+  border-radius: 8px;
+  padding: 2px 7px;
+  align-self: flex-start;
+}
+
+.pfwt-block-apply {
+  flex: none;
+  align-self: center;
+  min-height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  background: #F0C654;
+  color: #38352F;
+  font-size: 11.5px;
+  font-weight: 800;
+  gap: 3px;
+  white-space: nowrap;
+}
+
+.pfwt-block-apply.is-done {
+  background: #D7E7BC;
+  color: #3A5420;
 }
 
 .pfwt-optimal-banner {
@@ -961,10 +1108,153 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+}
+
+.pfwt-unstarted-row {
   padding: 8px 10px;
   background: #EFECE0;
   border-radius: 14px;
-  min-width: 0;
+}
+
+.pfwt-target-summary {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: #5E594C;
+}
+
+.pfwt-target-summary b {
+  color: #38352F;
+  font-weight: 800;
+}
+
+.pfwt-target-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: 14px;
+  background: #F4F1E6;
+  box-shadow: inset 0 0 0 1.5px rgba(215, 209, 191, 0.55);
+  text-align: left;
+}
+
+.pfwt-target-btn:hover:not(:disabled) {
+  background: #FFFDF6;
+  box-shadow: inset 0 0 0 1.5px #E8C152;
+}
+
+.pfwt-target-btn.is-new {
+  background: #FFFDF6;
+  box-shadow: inset 0 0 0 1.5px #F0C654;
+}
+
+.pfwt-target-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+
+.pfwt-target-field {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: #948F7E;
+  font-weight: 600;
+}
+
+.pfwt-bloom-chip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 11px;
+  background: #EFECE0;
+}
+
+.pfwt-bloom-chip.is-gold {
+  background: linear-gradient(145deg, #FCE79A 0%, #F2CA5B 100%);
+  box-shadow: inset 0 0 0 1px rgba(204, 152, 24, 0.35);
+}
+
+.pfwt-bloom-chip.is-purple {
+  background: linear-gradient(145deg, #EFE3FA 0%, #DFC8F4 100%);
+  box-shadow: inset 0 0 0 1px rgba(145, 96, 198, 0.28);
+}
+
+.pfwt-mini-bloom {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: #EFECE0;
+}
+
+.pfwt-mini-bloom.is-gold {
+  background: linear-gradient(145deg, #FCE79A 0%, #F2CA5B 100%);
+}
+
+.pfwt-mini-bloom.is-purple {
+  background: linear-gradient(145deg, #EFE3FA 0%, #DFC8F4 100%);
+}
+
+.pfwt-home-btn {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: 999px;
+  background: #EFECE0;
+  color: #4A463B;
+}
+
+.pfwt-home-btn:hover:not(:disabled) {
+  background: #E2DFD2;
+  color: #38352F;
+}
+
+.pfwt-home-btn.is-active {
+  background: #38352F;
+  color: #F0C654;
+}
+
+.pfwt-gain-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pfwt-gain-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.pfwt-gain-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px 2px 4px;
+  border-radius: 999px;
+  background: #EFECE0;
+  font-size: 11px;
+  font-weight: 700;
+  color: #4A463B;
+}
+
+.pfwt-gain-chip.is-new {
+  background: #FBF1CC;
+  color: #6B4A0D;
+  box-shadow: inset 0 0 0 1px #E8C152;
 }
 
 .pfwt-task-body {

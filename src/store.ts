@@ -1672,6 +1672,378 @@ export function confirmPlan(s: Save): Save {
   return next;
 }
 
+export type PulledFromItem = {
+  fieldId: string;
+  fieldName: string;
+  id: string;
+  stage: Stage;
+  qty: number;
+};
+
+function parseSimpleCoord(key?: string): { x: number; y: number } | null {
+  if (!key) return null;
+  const idx = key.indexOf(',');
+  if (idx <= 0 || idx >= key.length - 1) return null;
+  const x = Number(key.slice(0, idx));
+  const y = Number(key.slice(idx + 1));
+  return Number.isInteger(x) && Number.isInteger(y) ? { x, y } : null;
+}
+
+function samePlantExact(a?: Plant, b?: Plant): boolean {
+  if (!a && !b) return true;
+  return Boolean(a && b && a.id === b.id && a.stage === b.stage);
+}
+
+function plantKeyExact(p: Plant): string {
+  return `${p.id}\u0000${p.stage}`;
+}
+
+function fieldContaining(garden: Garden, key?: string): Field | undefined {
+  const pt = parseSimpleCoord(key);
+  if (!pt) return undefined;
+  return garden.fields.find(
+    (f) => pt.x >= f.x && pt.x < f.x + f.w && pt.y >= f.y && pt.y < f.y + f.h,
+  );
+}
+
+function ensureStockRow(stock: Stock, id: string): Record<Stage, number> {
+  let row = stock[id];
+  if (!row) {
+    row = { seed: 0, seedling: 0, bud: 0, plant: 0 };
+    stock[id] = row;
+  }
+  return row;
+}
+
+function rebuildDiffSteps(current: Layout, target: Layout): Step[] {
+  const work: Layout = clone(current);
+  const steps: Step[] = [];
+  const allKeys = Array.from(new Set([...Object.keys(work), ...Object.keys(target)])).sort();
+
+  const needsAdd = new Set<string>();
+  const needsRemove = new Set<string>();
+  for (const k of allKeys) {
+    const cur = work[k];
+    const dst = target[k];
+    if (samePlantExact(cur, dst)) continue;
+    if (cur) needsRemove.add(k);
+    if (dst) needsAdd.add(k);
+  }
+
+  // 先移除不需要再留在田间（或无法直接配对移动）的旧花，避免占位阻挡
+  const targetCount = new Map<string, number>();
+  for (const k of needsAdd) {
+    const dst = target[k]!;
+    const pk = plantKeyExact(dst);
+    targetCount.set(pk, (targetCount.get(pk) ?? 0) + 1);
+  }
+  const sourceCount = new Map<string, number>();
+  for (const k of needsRemove) {
+    const src = work[k]!;
+    const pk = plantKeyExact(src);
+    sourceCount.set(pk, (sourceCount.get(pk) ?? 0) + 1);
+  }
+  for (const k of Array.from(needsRemove)) {
+    const src = work[k]!;
+    const pk = plantKeyExact(src);
+    const needed = targetCount.get(pk) ?? 0;
+    const avail = sourceCount.get(pk) ?? 0;
+    if (avail > needed) {
+      steps.push({ kind: 'remove', from: k, plant: { id: src.id, stage: src.stage }, reason: '收回背包腾出位置' });
+      delete work[k];
+      needsRemove.delete(k);
+      sourceCount.set(pk, avail - 1);
+    }
+  }
+
+  // 贪心发出目标格当前为空的安全 move；若遇环状互换则临时 remove 一株破环
+  let guard = 0;
+  const maxGuard = (needsRemove.size + needsAdd.size) * 4 + 16;
+  while (needsRemove.size > 0 && guard < maxGuard) {
+    guard += 1;
+    let moved = false;
+    for (const from of Array.from(needsRemove)) {
+      const src = work[from];
+      if (!src) {
+        needsRemove.delete(from);
+        continue;
+      }
+      const pk = plantKeyExact(src);
+      let dest: string | undefined;
+      for (const to of needsAdd) {
+        if (work[to]) continue;
+        const dst = target[to];
+        if (dst && plantKeyExact(dst) === pk) {
+          dest = to;
+          break;
+        }
+      }
+      if (!dest) continue;
+      steps.push({ kind: 'move', from, to: dest, plant: { id: src.id, stage: src.stage }, reason: '移至目标位置' });
+      work[dest] = { id: src.id, stage: src.stage };
+      delete work[from];
+      needsRemove.delete(from);
+      needsAdd.delete(dest);
+      moved = true;
+      break;
+    }
+    if (moved) continue;
+    // 无空位可直接移入：取一株旧花先收回背包破环
+    const pick = needsRemove.values().next().value;
+    if (!pick) break;
+    const src = work[pick]!;
+    steps.push({ kind: 'remove', from: pick, plant: { id: src.id, stage: src.stage }, reason: '先收回背包以便换位' });
+    delete work[pick];
+    needsRemove.delete(pick);
+  }
+
+  // 最后从背包补入所有剩余目标格
+  for (const to of Array.from(needsAdd).sort()) {
+    const dst = target[to];
+    if (!dst || work[to]) continue;
+    steps.push({ kind: 'add', to, plant: { id: dst.id, stage: dst.stage }, reason: '按方案种下' });
+    work[to] = { id: dst.id, stage: dst.stage };
+  }
+
+  return steps;
+}
+
+/**
+ * 逐条确认当前方案中的某一步（用于「今日微调」一步步生效）。
+ * 保持剩余方案步骤与指纹有效；最后一步完成后清空方案并写入 confirmedGroups。
+ */
+export function confirmPlanStep(
+  s: Save,
+  stepIndex: number,
+  options?: { backup?: boolean },
+): Save {
+  if (!s || !Array.isArray(s.plans) || s.plans.length === 0) {
+    throw new Error('确认步骤失败：当前没有可确认的方案');
+  }
+  const selected = s.selected;
+  if (!Number.isSafeInteger(selected) || selected < 0 || selected >= s.plans.length) {
+    throw new Error('确认步骤失败：选中的方案索引无效');
+  }
+  const plan = s.plans[selected];
+  if (!plan) throw new Error('确认步骤失败：选中的方案不存在');
+  if (!s.planKey || s.planKey !== gardenKey(s.garden)) {
+    throw new Error('确认步骤失败：推荐已过期，请重新规划');
+  }
+  if (!Number.isSafeInteger(stepIndex) || stepIndex < 0 || stepIndex >= plan.steps.length) {
+    throw new Error('确认步骤失败：步骤编号无效');
+  }
+  const step = plan.steps[stepIndex]!;
+  const next = options?.backup ? backupInitial(s) : clone(s);
+  const g = next.garden;
+  const locks = new Set(g.locks);
+  const ensureEditable = (key: string | undefined, role: string): string => {
+    if (!key) throw new Error(`确认步骤失败：缺少${role}坐标`);
+    const field = fieldContaining(g, key);
+    if (!field) throw new Error(`确认步骤失败：${role}坐标 ${key} 不在花田内`);
+    if (field.locked || locks.has(key)) throw new Error(`确认步骤失败：${role}格 ${key} 已锁定`);
+    return key;
+  };
+  const ensureEmptySpot = (key: string): void => {
+    if (g.tiles[key] !== undefined) throw new Error(`确认步骤失败：目标格 ${key} 不可种植`);
+    const existing = g.layout[key];
+    if (existing) {
+      throw new Error(`目标格（${key}）当前还有「${existing.id}」，请先确认移走该格的步骤`);
+    }
+  };
+
+  if (step.kind === 'add') {
+    const to = ensureEditable(step.to, '目标');
+    ensureEmptySpot(to);
+    const row = ensureStockRow(g.stock, step.plant.id);
+    if (row[step.plant.stage] < 1) {
+      throw new Error(`确认步骤失败：背包中「${step.plant.id}${stages[step.plant.stage]}」数量不足`);
+    }
+    row[step.plant.stage] -= 1;
+    g.layout[to] = { id: step.plant.id, stage: step.plant.stage };
+  } else if (step.kind === 'remove') {
+    const from = ensureEditable(step.from, '起点');
+    const source = g.layout[from];
+    if (!source || source.id !== step.plant.id || source.stage !== step.plant.stage) {
+      throw new Error(`确认步骤失败：起点格 ${from} 花株与步骤不一致`);
+    }
+    delete g.layout[from];
+    const row = ensureStockRow(g.stock, step.plant.id);
+    row[step.plant.stage] += 1;
+  } else {
+    const from = ensureEditable(step.from, '起点');
+    const to = ensureEditable(step.to, '目标');
+    if (from === to) throw new Error('确认步骤失败：起点与目标不能相同');
+    const source = g.layout[from];
+    if (!source || source.id !== step.plant.id || source.stage !== step.plant.stage) {
+      throw new Error(`确认步骤失败：起点格 ${from} 花株与步骤不一致`);
+    }
+    ensureEmptySpot(to);
+    delete g.layout[from];
+    g.layout[to] = { id: step.plant.id, stage: step.plant.stage };
+  }
+
+  const remainingSteps = plan.steps.filter((_, idx) => idx !== stepIndex);
+  const date = today();
+  const usedMoves = dayMoves(next.history, date);
+  const addedMove = step.kind === 'move' ? 1 : 0;
+  next.history = upsertDailySnapshot(next.history, makeSnapshot(g, date, usedMoves + addedMove));
+  const actionLabel = step.kind === 'add' ? '种下' : step.kind === 'remove' ? '收回' : '移动';
+  next.log.push({
+    id: nextLogId(next.log, `微调-${date}`),
+    date,
+    text: `确认微调：${actionLabel} ${step.plant.id}（${stages[step.plant.stage]}）`,
+    delta: 0,
+  });
+
+  if (remainingSteps.length === 0) {
+    if (plan.phase !== undefined) g.confirmedGroups = clone(plan.groups);
+    next.plans = [];
+    next.checked = [];
+    next.selected = 0;
+    delete next.planKey;
+  } else {
+    next.plans = [{ ...clone(plan), steps: clone(remainingSteps) }];
+    next.checked = [];
+    next.selected = 0;
+    next.planKey = gardenKey(g);
+  }
+  return next;
+}
+
+/**
+ * 逐田确认当前方案中的某一块农田（用于「全园重排」一块块确认生效）。
+ * 先把该田需要更换的旧花收回背包，再优先从背包种入新花；背包不足时自动从其他未确认且需要调整的旧田调拨，
+ * 确保任意顺序确认都不卡死且全园库存 100% 守恒。
+ */
+export function confirmPlanField(
+  s: Save,
+  fieldId: string,
+  options?: { backup?: boolean },
+): { save: Save; pulledFrom: PulledFromItem[] } {
+  if (!s || !Array.isArray(s.plans) || s.plans.length === 0) {
+    throw new Error('确认田块失败：当前没有可确认的方案');
+  }
+  const selected = s.selected;
+  if (!Number.isSafeInteger(selected) || selected < 0 || selected >= s.plans.length) {
+    throw new Error('确认田块失败：选中的方案索引无效');
+  }
+  const plan = s.plans[selected];
+  if (!plan) throw new Error('确认田块失败：选中的方案不存在');
+  if (!s.planKey || s.planKey !== gardenKey(s.garden)) {
+    throw new Error('确认田块失败：推荐已过期，请重新规划');
+  }
+  const targetField = s.garden.fields.find((f) => f.id === fieldId);
+  if (!targetField) throw new Error('确认田块失败：未找到指定农田');
+  if (targetField.locked) throw new Error(`确认田块失败：「${targetField.name}」已锁定`);
+
+  const next = options?.backup ? backupInitial(s) : clone(s);
+  const g = next.garden;
+  const locks = new Set(g.locks);
+  const fieldKeys: string[] = [];
+  for (let y = targetField.y; y < targetField.y + targetField.h; y += 1) {
+    for (let x = targetField.x; x < targetField.x + targetField.w; x += 1) {
+      fieldKeys.push(`${x},${y}`);
+    }
+  }
+  const fieldKeySet = new Set(fieldKeys);
+  const beforeMoves = new Map<string, number>();
+  let changedCells = 0;
+
+  // 1. 先把该田内需要改变的旧花退回背包
+  for (const key of fieldKeys) {
+    if (locks.has(key) || g.tiles[key] !== undefined) continue;
+    const before = g.layout[key];
+    const after = plan.layout[key];
+    if (samePlantExact(before, after)) continue;
+    changedCells += 1;
+    if (before) {
+      const row = ensureStockRow(g.stock, before.id);
+      row[before.stage] += 1;
+      delete g.layout[key];
+      const pk = plantKeyExact(before);
+      beforeMoves.set(pk, (beforeMoves.get(pk) ?? 0) + 1);
+    }
+  }
+
+  if (changedCells === 0) {
+    return { save: next, pulledFrom: [] };
+  }
+
+  // 2. 按目标摆法种入该田；背包不足时从其他尚未匹配目标的未锁旧田调拨
+  const pulledMap = new Map<string, PulledFromItem>();
+  const addPulled = (donorField: Field, plant: Plant): void => {
+    const key = `${donorField.id}\u0000${plant.id}\u0000${plant.stage}`;
+    const prev = pulledMap.get(key);
+    if (prev) prev.qty += 1;
+    else {
+      pulledMap.set(key, {
+        fieldId: donorField.id,
+        fieldName: donorField.name,
+        id: plant.id,
+        stage: plant.stage,
+        qty: 1,
+      });
+    }
+  };
+
+  for (const key of fieldKeys) {
+    if (locks.has(key) || g.tiles[key] !== undefined) continue;
+    const after = plan.layout[key];
+    if (!after || g.layout[key]) continue;
+    const row = ensureStockRow(g.stock, after.id);
+    if (row[after.stage] > 0) {
+      row[after.stage] -= 1;
+      g.layout[key] = { id: after.id, stage: after.stage };
+      continue;
+    }
+    let donorKey: string | undefined;
+    let donorField: Field | undefined;
+    for (const [k, pl] of Object.entries(g.layout)) {
+      if (fieldKeySet.has(k) || locks.has(k)) continue;
+      if (pl.id !== after.id || pl.stage !== after.stage) continue;
+      if (samePlantExact(plan.layout[k], pl)) continue;
+      const df = fieldContaining(g, k);
+      if (!df || df.locked) continue;
+      donorKey = k;
+      donorField = df;
+      break;
+    }
+    if (!donorKey || !donorField) {
+      throw new Error(`确认田块失败：缺少「${after.id}${stages[after.stage]}」可供摆入`);
+    }
+    delete g.layout[donorKey];
+    g.layout[key] = { id: after.id, stage: after.stage };
+    addPulled(donorField, after);
+  }
+
+  // 3. 重新计算剩余无碰撞步骤；若全部格子均与方案一致则完成本次重排
+  const remainingSteps = rebuildDiffSteps(g.layout, plan.layout);
+  const date = today();
+  const usedMoves = dayMoves(next.history, date);
+  const addedMoves = remainingSteps.length === 0 ? 0 : Math.max(0, Array.from(pulledMap.values()).reduce((sum, it) => sum + it.qty, 0));
+  next.history = upsertDailySnapshot(next.history, makeSnapshot(g, date, usedMoves + addedMoves));
+  next.log.push({
+    id: nextLogId(next.log, `确认田块-${date}`),
+    date,
+    text: `确认田块：${targetField.name}`,
+    delta: 0,
+  });
+
+  if (remainingSteps.length === 0) {
+    if (plan.phase !== undefined) g.confirmedGroups = clone(plan.groups);
+    next.plans = [];
+    next.checked = [];
+    next.selected = 0;
+    delete next.planKey;
+  } else {
+    next.plans = [{ ...clone(plan), steps: remainingSteps }];
+    next.checked = [];
+    next.selected = 0;
+    next.planKey = gardenKey(g);
+  }
+  return { save: next, pulledFrom: Array.from(pulledMap.values()) };
+}
+
 /** 确认框之前不写入，提交回调在同一事务内先备份、再覆盖。 */
 export async function executeRecommendation(
   s: Save,

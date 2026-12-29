@@ -156,7 +156,8 @@ export function summarizeAdjustments(garden: Garden, plan: Plan | undefined): Ad
   const groups: AdjustmentGroup[] = [];
   for (const bucket of buckets.values()) {
     const field = bucket.field;
-    const fieldLabel = field ? `${fieldCode(garden, field)} ${field.name}` : '田外';
+    const code = field ? fieldCode(garden, field) : '';
+    const fieldLabel = field ? (code === field.name ? field.name : `${code} ${field.name}`) : '田外';
     const positions = positionText(garden, field, bucket.coords);
     const first = bucket.steps[0];
     const firstKey = first ? targetKey(first.step) : undefined;

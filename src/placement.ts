@@ -4784,21 +4784,50 @@ function computePlanGardenUncached(ng: Garden, phase: Phase): Plan[] {
     const ev = evaluatePlanLayersWithGroups(ng, plan, 'daily', deps);
     return { plan, layers: ev.layers, cur: ev.cur, pend: ev.pend };
   });
-  let bestEntry = evaluated[0];
+  // 幂等与净收益门槛：若候选方案包含搬动/回收（move/remove），必须带来真实核心收益
+  // （推进进度/未解锁路线、提升有效或待开花机会、或增加金花花苞育苗数），否则回退为保持现状。
+  const keepPlan: Plan = {
+    name: dailyPlanName('least'),
+    layout: cloneLayout(ng.layout),
+    groups: selectValidPlanGroups(ng, { name: '', layout: cloneLayout(ng.layout), groups: [], steps: [], warnings: [], phase: 'daily' }, rawCurrent, false),
+    steps: [],
+    warnings: [],
+    phase: 'daily',
+  };
+  const keepEv = evaluatePlanLayersWithGroups(ng, keepPlan, 'daily', deps);
+  const countGoldBuds = (layout: Layout): number => {
+    let n = 0;
+    for (const pl of Object.values(layout)) {
+      if (pl && pl.stage === 'bud' && quality(pl.id) === 'gold') n += 1;
+    }
+    return n;
+  };
+  const keepGoldBuds = countGoldBuds(ng.layout);
+  const hasRealAdjustmentGain = (entry: { plan: Plan; layers: PlanLayers }): boolean => {
+    if (adjustmentsOf(entry.plan) === 0) return true;
+    if (compareNumberLists(entry.layers.progress, keepEv.layers.progress) > 0) return true;
+    if (compareNumberLists(entry.layers.opportunity, keepEv.layers.opportunity) > 0) return true;
+    if (countGoldBuds(entry.plan.layout) > keepGoldBuds) return true;
+    return false;
+  };
+  const keepEntry = { plan: keepPlan, layers: keepEv.layers, cur: keepEv.cur, pend: keepEv.pend };
+  const gatedEvaluated = evaluated.map((e) => (hasRealAdjustmentGain(e) ? e : keepEntry));
+
+  let bestEntry = gatedEvaluated[0];
   if (bestEntry) {
-    for (const e of evaluated.slice(1)) {
+    for (const e of gatedEvaluated.slice(1)) {
       if (comparePlanLayers(e.layers, bestEntry.layers, false) > 0) bestEntry = e;
     }
   }
-  let oppEntry = evaluated[0];
+  let oppEntry = gatedEvaluated[0];
   if (oppEntry) {
-    for (const e of evaluated.slice(1)) {
+    for (const e of gatedEvaluated.slice(1)) {
       if (comparePlanLayers(e.layers, oppEntry.layers, true) > 0) oppEntry = e;
     }
   }
-  let leastEntry = evaluated[0];
+  let leastEntry = gatedEvaluated[0];
   if (leastEntry) {
-    for (const e of evaluated.slice(1)) {
+    for (const e of gatedEvaluated.slice(1)) {
       const adj = adjustmentsOf(e.plan);
       const adjLeast = adjustmentsOf(leastEntry.plan);
       if (adj < adjLeast || (adj === adjLeast && comparePlanLayers(e.layers, leastEntry.layers, false) > 0)) {
@@ -4806,10 +4835,10 @@ function computePlanGardenUncached(ng: Garden, phase: Phase): Plan[] {
       }
     }
   }
-  const recommended = bestEntry ? bestEntry.plan : rec;
-  const breedPlan = oppEntry ? oppEntry.plan : breed;
-  const leastPlan = leastEntry ? leastEntry.plan : least;
-  const evalByPlan = new Map(evaluated.map((e) => [e.plan, e] as const));
+  const recommended = bestEntry ? bestEntry.plan : keepPlan;
+  const breedPlan = oppEntry ? oppEntry.plan : keepPlan;
+  const leastPlan = leastEntry ? leastEntry.plan : keepPlan;
+  const evalByPlan = new Map(gatedEvaluated.map((e) => [e.plan, e] as const));
   const baseRuleViolationKeys = new Set(
     recipeRuleViolationsFromGroups(ng.layout, rawCurrent, rawPending).map((item) => item.key),
   );

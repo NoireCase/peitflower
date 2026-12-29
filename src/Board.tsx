@@ -8,6 +8,14 @@ import { predictSpawnSlots } from './spawnPredict';
 import { Bloom } from './ui';
 import './board.css';
 
+export type BoardCamera = {
+  tx: number;
+  ty: number;
+  scale: number;
+  userAdjusted: boolean;
+  boundsSig?: string;
+};
+
 export type BoardProps = {
   g: Garden;
   plan?: Plan;
@@ -22,6 +30,8 @@ export type BoardProps = {
   categories?: Record<string, string>;
   onFocusField?: (fieldId: string) => void;
   onCameraInteract?: (kind: 'pan' | 'zoom') => void;
+  savedCamera?: BoardCamera | null;
+  onCameraChange?: (cam: BoardCamera) => void;
 };
 
 type DragState = { mode: 'select' | 'move'; a: string; b: string };
@@ -99,8 +109,14 @@ export function Board({
   categories,
   onFocusField,
   onCameraInteract,
+  savedCamera,
+  onCameraChange,
 }: BoardProps) {
-  const [cam, setCam] = useState<Camera>({ tx: 20, ty: 26, scale: 1 });
+  const [cam, setCam] = useState<Camera>(() =>
+    savedCamera?.userAdjusted
+      ? { tx: savedCamera.tx, ty: savedCamera.ty, scale: savedCamera.scale }
+      : { tx: 20, ty: 26, scale: 1 },
+  );
   const [panning, setPanning] = useState(false);
   const [drag, setDrag] = useState<DragState | null>(null);
   const [focusId, setFocusId] = useState('');
@@ -111,13 +127,28 @@ export function Board({
   const dragRef = useRef<DragRef | null>(null);
   const panRef = useRef<PanRef | null>(null);
   const clickStamp = useRef(-Infinity);
-  const autoFitRef = useRef(true);
+  const autoFitRef = useRef(!savedCamera?.userAdjusted);
+  const restoredBoundsRef = useRef<string | null>(
+    savedCamera?.userAdjusted ? (savedCamera.boundsSig ?? '') : null,
+  );
   const interactRef = useRef(onCameraInteract);
   interactRef.current = onCameraInteract;
+  const cameraChangeRef = useRef(onCameraChange);
+  cameraChangeRef.current = onCameraChange;
+  const boundsSigRef = useRef('');
 
-  const commitCam = useCallback((next: Camera) => {
+  const commitCam = useCallback((next: Camera, userAdjusted?: boolean) => {
     camRef.current = next;
     setCam(next);
+    if (userAdjusted !== undefined) {
+      cameraChangeRef.current?.({
+        tx: next.tx,
+        ty: next.ty,
+        scale: next.scale,
+        userAdjusted,
+        boundsSig: boundsSigRef.current,
+      });
+    }
   }, []);
 
   const isActual = view === 'actual';
@@ -371,8 +402,11 @@ export function Board({
     const scale = clampScale(Math.min(availW / planeW, availH / planeH));
     const tx = padLeft + (availW - planeW * scale) / 2;
     const ty = padTop + (availH - planeH * scale) / 2;
-    commitCam({ tx, ty, scale });
+    commitCam({ tx, ty, scale }, false);
   }, [planeW, planeH, commitCam]);
+
+  const boundsSig = `${cols}x${rows}:${bigSpan ? '1' : '0'}:${activeField?.id ?? ''}:${viewMinX},${viewMinY}`;
+  boundsSigRef.current = boundsSig;
 
   const zoomAt = useCallback((factor: number, cx?: number, cy?: number, notifyInteract = true) => {
     const vp = viewportRef.current;
@@ -388,14 +422,22 @@ export function Board({
       tx: ax - worldX * nextScale,
       ty: ay - worldY * nextScale,
       scale: nextScale,
-    });
+    }, true);
     if (notifyInteract) interactRef.current?.('zoom');
   }, [commitCam]);
 
   useEffect(() => {
+    if (restoredBoundsRef.current !== null) {
+      const savedSig = restoredBoundsRef.current;
+      restoredBoundsRef.current = null;
+      if (savedSig === '' || savedSig === boundsSig) {
+        autoFitRef.current = false;
+        return;
+      }
+    }
     autoFitRef.current = true;
     fit();
-  }, [cols, rows, bigSpan, activeField?.id, fit]);
+  }, [boundsSig, fit]);
 
   useEffect(() => {
     const vp = viewportRef.current;
@@ -450,7 +492,7 @@ export function Board({
     if (y0 < pad) nextTy += pad - y0;
     else if (y0 + cellScreen > vp.clientHeight - 60) nextTy -= y0 + cellScreen - (vp.clientHeight - 60);
     if (nextTx !== cur.tx || nextTy !== cur.ty) {
-      commitCam({ tx: nextTx, ty: nextTy, scale: cur.scale });
+      commitCam({ tx: nextTx, ty: nextTy, scale: cur.scale }, !autoFitRef.current);
     }
   }, [pos, bigSpan, activeField?.id, g.fields, viewMinX, viewMinY, commitCam]);
 
@@ -489,7 +531,7 @@ export function Board({
       tx: p.startTx + dx,
       ty: p.startTy + dy,
       scale: camRef.current.scale,
-    });
+    }, true);
   };
 
   const endPan = () => {

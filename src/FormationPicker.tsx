@@ -31,6 +31,7 @@ export const FORMATION_CARDS: readonly FormationCardMeta[] = [
       { label: '高产', tone: 'pro' },
       { label: '自动搭配', tone: 'pro' },
       { label: '排法不统一', tone: 'con' },
+      { label: '不易一眼认新花', tone: 'con' },
     ],
   },
   {
@@ -39,8 +40,8 @@ export const FORMATION_CARDS: readonly FormationCardMeta[] = [
     shortName: '隔行横排',
     tagline: '种一行、空一行',
     tags: [
-      { label: '整齐', tone: 'pro' },
-      { label: '好看', tone: 'pro' },
+      { label: '整齐好看', tone: 'pro' },
+      { label: '空行一眼认新花', tone: 'pro' },
       { label: '易核对', tone: 'pro' },
       { label: '费格数', tone: 'con' },
     ],
@@ -51,7 +52,7 @@ export const FORMATION_CARDS: readonly FormationCardMeta[] = [
     shortName: '三行通道',
     tagline: '两行花夹一行空道',
     tags: [
-      { label: '较整齐', tone: 'pro' },
+      { label: '空道好认新花', tone: 'pro' },
       { label: '空间均衡', tone: 'pro' },
       { label: '略紧凑', tone: 'con' },
     ],
@@ -65,6 +66,7 @@ export const FORMATION_CARDS: readonly FormationCardMeta[] = [
       { label: '防串色', tone: 'pro' },
       { label: '出苗位多', tone: 'pro' },
       { label: '格数减半', tone: 'con' },
+      { label: '不易一眼认新花', tone: 'con' },
     ],
   },
   {
@@ -76,6 +78,7 @@ export const FORMATION_CARDS: readonly FormationCardMeta[] = [
       { label: '极省地', tone: 'pro' },
       { label: '触发最高', tone: 'pro' },
       { label: '摆着费眼', tone: 'con' },
+      { label: '难一眼认新花', tone: 'con' },
     ],
   },
 ];
@@ -268,7 +271,7 @@ export function FormationPicker({
         <header className="pff-modal-head">
           <div>
             <h2>选择花田摆放阵型</h2>
-            <p className="pff-modal-sub">点击任意阵型选择，切换后可立即重排查看效果。</p>
+            <p className="pff-modal-sub">重视一眼认新花、少费眼可选「隔行横排 / 三行通道」；追求极限出花效率可选「自动最优 / 极限高密」。</p>
           </div>
           <button
             type="button"

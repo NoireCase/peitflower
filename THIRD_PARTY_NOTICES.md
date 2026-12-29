@@ -11,6 +11,7 @@
   - `src-tauri/recognizer/data/flower_inventory.npz`：93 色 × 花苞/花株共 186 张花朵卡片识别图谱（上游依据星布谷地 BWIKI 公开图标缩略生成）。
   - `src-tauri/recognizer/data/flower_ui.npz`：界面数字识别模板。
 - 修改说明：Peitflower 针对单页无滚动条判定、残缺数字拒绝（如 `31` 不误读为 `1`）及独立工作进程协议进行了适配；完整对应源码已随本仓库 `src-tauri/recognizer/` 公开提供。
+- 算法参考说明：除本地识图组件适配外，`src/formations.ts` 中的出苗空位期望评分模型、稀缺亲本星形包围与共享亲本无冲突多色混排思路亦参考了 MaaPetit 花朵工作台设计与社区讨论（由本项目以 TypeScript 独立实现，同样按 AGPL-3.0-only 开源）。
 
 ## 2. 星布谷地 BWIKI（杂交配方事实）
 

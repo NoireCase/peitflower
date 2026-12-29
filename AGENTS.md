@@ -48,6 +48,7 @@ Petitflower 是帮助玩家减少操作成本和思考成本的花田管理辅�
 - **契约优先**：`model.ts`、`tasks.ts`、`placement.ts`、`inspection.ts` 的导出名、`Page`/`Props`、各页面命名导出和 `Bloom` 的签名属于模块契约，改名前先确认所有调用方与测试。页面只通过 `Props` 获取状态和回调，不自行重写持久化、规划或库存逻辑。
 - **导入约定**：本地模块省略扩展名；`engine.ts` 只依赖 `./model`、`./data`、`./placement`、`./tasks`、`./zones`、`./group-rules` 与内部函数；`production.ts` 只依赖 `./model`、`./data`、`./tasks`、`./zones`、`./inspection`、`./group-rules`、`./breeding`（不依赖 `./engine`）；`placement.ts` 可依赖 `./production`。不要引入第二套状态管理、日期库、UI 框架或服务端请求。
 - **中文产品**：界面文案、错误和日志用简短中文；技术标识符（类型名、字段名、事件 ID 前缀）保持英文。图标只用 `lucide-react` 线图标，不用 emoji；花色以 `Flower.hex` 为准。
+- **中文提交与发布**：所有 Git 提交信息（commit message，可保留 `feat:`/`fix:`/`docs:`/`chore:`/`release:` 前缀但描述主体必须用中文）、标签注释（tag）与 GitHub Release 标题及发行说明一律使用中文。
 - **TS 严格**：保持 `strict` 通过。避免 `any`、非空断言和无理由的类型转换；外部数据（JSON、文本、IndexedDB、Worker 消息）先验证再当类型使用。
 - **依赖不重写**：不复制或改写已有依赖、全局 CSS 与 `Bloom`。组件私有样式必须带前缀并单独 `import`，避免覆盖全局基础样式。
 

@@ -48,6 +48,7 @@ export function Stock({ s, update, notify, defaultTab = 'stock' }: StockProps) {
   const isDesktop = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
   const [tab, setTab] = useState<'stock' | 'recipes'>(defaultTab);
   const [recipeSpecies, setRecipeSpecies] = useState<string>('全部');
+  const [addingRecipe, setAddingRecipe] = useState(false);
   const [query, setQuery] = useState('');
   const [onlyInBag, setOnlyInBag] = useState(false);
   const [onlyMissing, setOnlyMissing] = useState(false);
@@ -275,6 +276,25 @@ export function Stock({ s, update, notify, defaultTab = 'stock' }: StockProps) {
     setPanel('sell');
   };
 
+  const filteredRecipeCount = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return g.recipes.filter((r) => {
+      const fChild = flowers.find((f) => f.id === r.child);
+      const fA = flowers.find((f) => f.id === r.a);
+      const sp = fChild?.species ?? fA?.species ?? '';
+      if (recipeSpecies !== '全部' && sp !== recipeSpecies) return false;
+      if (
+        q &&
+        !r.a.toLowerCase().includes(q) &&
+        !r.b.toLowerCase().includes(q) &&
+        !r.child.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    }).length;
+  }, [g.recipes, recipeSpecies, query]);
+
   const visibleStages: Stage[] = showSeeds ? STAGES : ['plant', 'bud'];
 
   return (
@@ -296,6 +316,7 @@ export function Stock({ s, update, notify, defaultTab = 'stock' }: StockProps) {
             className={tab === 'stock' ? 'is-active' : undefined}
             onClick={() => {
               setTab('stock');
+              setAddingRecipe(false);
               setFilterOpen(false);
               setMoreOpen(false);
             }}
@@ -334,17 +355,20 @@ export function Stock({ s, update, notify, defaultTab = 'stock' }: StockProps) {
           </label>
 
           {tab === 'recipes' ? (
-            <select
-              className="pfbg-species-select"
-              aria-label="按花系筛选配方"
-              value={recipeSpecies}
-              onChange={(e) => setRecipeSpecies(e.target.value)}
-            >
-              <option value="全部">全部花系</option>
-              {SPECIES_LIST.map((sp) => (
-                <option key={sp} value={sp}>{sp}</option>
-              ))}
-            </select>
+            <>
+              <select
+                className="pfbg-species-select"
+                aria-label="按花系筛选配方"
+                value={recipeSpecies}
+                onChange={(e) => setRecipeSpecies(e.target.value)}
+              >
+                <option value="全部">全部花系</option>
+                {SPECIES_LIST.map((sp) => (
+                  <option key={sp} value={sp}>{sp}</option>
+                ))}
+              </select>
+              <span className="pfbg-summary-line">共 {filteredRecipeCount} 条配方</span>
+            </>
           ) : (
             <>
               <div className="pfbg-pop-wrap">
@@ -434,7 +458,18 @@ export function Stock({ s, update, notify, defaultTab = 'stock' }: StockProps) {
           )}
         </div>
 
-        {tab === 'stock' && (
+        {tab === 'recipes' ? (
+          <div className="pfbg-toolbar-right">
+            <button
+              type="button"
+              className={`primary pfbg-sync-btn${addingRecipe ? ' is-active' : ''}`}
+              onClick={() => setAddingRecipe((v) => !v)}
+            >
+              <Plus size={14} />
+              新增自定义配方
+            </button>
+          </div>
+        ) : (
           <div className="pfbg-toolbar-right">
             <button
               type="button"
@@ -597,7 +632,16 @@ export function Stock({ s, update, notify, defaultTab = 'stock' }: StockProps) {
       )}
 
       {tab === 'recipes' ? (
-        <RecipeCatalog s={s} update={update} notify={notify} species={recipeSpecies} query={query} />
+        <RecipeCatalog
+          s={s}
+          update={update}
+          notify={notify}
+          species={recipeSpecies}
+          query={query}
+          adding={addingRecipe}
+          onAddingChange={setAddingRecipe}
+          hideHeader
+        />
       ) : speciesGroups.length === 0 ? (
         <div className="pfbg-empty">没有符合条件的花朵，可调整筛选或点「识图同步」。</div>
       ) : (
@@ -623,9 +667,6 @@ export function Stock({ s, update, notify, defaultTab = 'stock' }: StockProps) {
                   <span className="pfbg-group-stats">
                     <span className={`pfbg-stat-bag${group.bagSum > 0 ? ' is-has' : ''}`}>
                       包里 {group.bagSum}
-                      {group.bagSum > 0 && (group.plantSum > 0 || group.budSum > 0)
-                        ? ` · 株${group.plantSum} 苞${group.budSum}`
-                        : ''}
                     </span>
                     <span className="pfbg-stat-field">田间 {group.fieldSum}</span>
                   </span>
@@ -645,13 +686,13 @@ export function Stock({ s, update, notify, defaultTab = 'stock' }: StockProps) {
                       return (
                         <article
                           key={fl.id}
-                          className={`pfbg-slot${bagSum > 0 ? ' is-in-bag' : ''}${!unlocked ? ' is-locked' : ''}`}
+                          className={`pfbg-slot${unlocked ? ' is-collected' : ' is-locked'}`}
                         >
                           {/* 第 1 层：身份 */}
                           <div className="pfbg-slot-top">
                             <button
                               type="button"
-                              className="pfbg-bloom-wrap"
+                              className={`pfbg-bloom-wrap${q === 'gold' ? ' is-gold' : q === 'purple' ? ' is-purple' : ''}`}
                               onClick={() => setDetailFlowerId(fl.id)}
                               title={`查看「${fl.id}」的杂交配方与目标设置`}
                             >
@@ -783,6 +824,7 @@ export function Stock({ s, update, notify, defaultTab = 'stock' }: StockProps) {
           update={update}
           notify={notify}
           flowerId={detailFlowerId}
+          showSeeds={showSeeds}
           onClose={() => setDetailFlowerId(null)}
         />
       )}

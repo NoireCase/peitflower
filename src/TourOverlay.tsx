@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Check, Hand } from 'lucide-react';
 import './tour.css';
 
@@ -9,8 +9,14 @@ export type TourStepDef = {
   title: string;
   bullets: readonly (readonly TourSegment[])[];
   nextLabel?: string;
-  /** 切到下一步前，用模拟鼠标光标滑到此按钮上并执行真实点击。 */
-  clickBeforeNextSelector?: string;
+  /** 气泡相对高亮区的水平对齐方式（下方/上方空间充足时生效）。 */
+  align?: 'left' | 'center' | 'right';
+  /** 纯视觉指引鼠标指向的选择器（只做提示动画，绝不自动点击）。 */
+  pointToSelector?: string;
+  /** 等待玩家自己点击页面元素完成动作，禁止软件代点。 */
+  waitForUserAction?: boolean;
+  /** 等待玩家操作时的按钮禁用提示文案。 */
+  pendingLabel?: string;
   /** 交互式「你来试试」提示文案；配置后未完成前提示先尝试互动。 */
   interactionPrompt?: string;
   /** 完成交互后的鼓励提示文案。 */
@@ -20,7 +26,7 @@ export type TourStepDef = {
 };
 
 type RectBox = { left: number; top: number; width: number; height: number };
-type CursorAnim = { x: number; y: number; clicking: boolean; visible: boolean };
+type PointPos = { x: number; y: number };
 
 export type TourOverlayProps = {
   steps: readonly TourStepDef[];
@@ -49,39 +55,34 @@ function measureTarget(selector: string): RectBox | null {
   };
 }
 
+function measureCenter(selector: string): PointPos | null {
+  if (typeof document === 'undefined') return null;
+  const el = document.querySelector<HTMLElement>(selector);
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return null;
+  return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+}
+
 export function TourOverlay({ steps, stepIndex, onNext, onSkip }: TourOverlayProps) {
   const step = steps[stepIndex];
   const [rect, setRect] = useState<RectBox | null>(null);
+  const [hintPt, setHintPt] = useState<PointPos | null>(null);
   const [vw, setVw] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 1280));
   const [vh, setVh] = useState(() => (typeof window !== 'undefined' ? window.innerHeight : 720));
-  const [animating, setAnimating] = useState(false);
-  const [cursor, setCursor] = useState<CursorAnim | null>(null);
-  const timersRef = useRef<number[]>([]);
-  const nextBtnRef = useRef<HTMLButtonElement>(null);
-  const advancingRef = useRef(false);
-
-  const clearTimers = () => {
-    for (const id of timersRef.current) window.clearTimeout(id);
-    timersRef.current = [];
-  };
+  const bubbleRef = useRef<HTMLDivElement>(null);
+  const [bubbleH, setBubbleH] = useState(280);
 
   useEffect(() => {
-    return () => clearTimers();
-  }, []);
-
-  useEffect(() => {
-    setAnimating(false);
-    setCursor(null);
-    advancingRef.current = false;
-    clearTimers();
     if (!step) return undefined;
     const sync = () => {
       setVw(window.innerWidth);
       setVh(window.innerHeight);
       setRect(measureTarget(step.targetSelector));
+      setHintPt(step.pointToSelector ? measureCenter(step.pointToSelector) : null);
     };
     sync();
-    const t = window.setTimeout(sync, 140);
+    const t = window.setTimeout(sync, 160);
     window.addEventListener('resize', sync);
     window.addEventListener('scroll', sync, true);
     return () => {
@@ -89,15 +90,22 @@ export function TourOverlay({ steps, stepIndex, onNext, onSkip }: TourOverlayPro
       window.removeEventListener('resize', sync);
       window.removeEventListener('scroll', sync, true);
     };
-  }, [step, stepIndex]);
+  }, [step, stepIndex, step?.pointToSelector]);
+
+  useLayoutEffect(() => {
+    const el = bubbleRef.current;
+    if (!el) return;
+    const h = Math.ceil(el.getBoundingClientRect().height);
+    if (h > 0 && Math.abs(h - bubbleH) > 2) setBubbleH(h);
+  }, [step, stepIndex, vw, vh, bubbleH]);
 
   if (!step) return null;
 
   const isLast = stepIndex >= steps.length - 1;
-  const needsInteraction = Boolean(step.interactionPrompt && !step.interactionCompleted);
-  const bubbleW = Math.min(372, vw - 32);
+  const needsInteraction = Boolean(step.waitForUserAction || (step.interactionPrompt && !step.interactionCompleted));
+  const bubbleW = Math.min(340, vw - 32);
   let bubbleLeft = (vw - bubbleW) / 2;
-  let bubbleTop = vh - 250;
+  let bubbleTop = vh - bubbleH - 16;
 
   if (rect) {
     const spaceBelow = vh - (rect.top + rect.height);
@@ -105,74 +113,39 @@ export function TourOverlay({ steps, stepIndex, onNext, onSkip }: TourOverlayPro
     const spaceRight = vw - (rect.left + rect.width);
     const spaceLeft = rect.left;
 
-    if (spaceBelow >= 230) {
+    const alignedLeft = (): number => {
+      if (step.align === 'right') {
+        return Math.max(16, Math.min(vw - bubbleW - 16, rect.left + rect.width - bubbleW - 12));
+      }
+      if (step.align === 'center') {
+        return Math.max(16, Math.min(vw - bubbleW - 16, rect.left + (rect.width - bubbleW) / 2));
+      }
+      return Math.max(16, Math.min(vw - bubbleW - 16, rect.left + 16));
+    };
+
+    if (spaceBelow >= bubbleH + 28) {
       bubbleTop = rect.top + rect.height + 14;
-      bubbleLeft = Math.max(16, Math.min(vw - bubbleW - 16, rect.left + 16));
-    } else if (spaceAbove >= 230) {
-      bubbleTop = Math.max(16, rect.top - 224);
-      bubbleLeft = Math.max(16, Math.min(vw - bubbleW - 16, rect.left + 16));
-    } else if (spaceLeft >= bubbleW + 24) {
-      bubbleLeft = rect.left - bubbleW - 16;
-      bubbleTop = Math.max(16, Math.min(vh - 240, rect.top + 16));
+      bubbleLeft = alignedLeft();
+    } else if (spaceAbove >= bubbleH + 28) {
+      bubbleTop = rect.top - bubbleH - 14;
+      bubbleLeft = alignedLeft();
     } else if (spaceRight >= bubbleW + 24) {
       bubbleLeft = rect.left + rect.width + 16;
-      bubbleTop = Math.max(16, Math.min(vh - 240, rect.top + 16));
+      bubbleTop = rect.top + 12;
+    } else if (spaceLeft >= bubbleW + 24) {
+      bubbleLeft = rect.left - bubbleW - 16;
+      bubbleTop = rect.top + 12;
     } else {
-      bubbleLeft = Math.max(16, Math.min(vw - bubbleW - 16, (vw - bubbleW) / 2));
-      bubbleTop = Math.max(16, Math.min(vh - 240, vh - 250));
+      bubbleLeft = (vw - bubbleW) / 2;
+      bubbleTop = vh - bubbleH - 20;
     }
   }
+  bubbleLeft = Math.max(16, Math.min(vw - bubbleW - 16, bubbleLeft));
+  bubbleTop = Math.max(16, Math.min(vh - bubbleH - 16, bubbleTop));
 
   const handleNextClick = () => {
-    if (animating || advancingRef.current || needsInteraction) return;
-    const targetSel = step.clickBeforeNextSelector;
-    if (!targetSel || typeof document === 'undefined') {
-      advancingRef.current = true;
-      onNext();
-      return;
-    }
-    const targetEl = document.querySelector<HTMLElement>(targetSel);
-    if (!targetEl) {
-      advancingRef.current = true;
-      onNext();
-      return;
-    }
-    const tr = targetEl.getBoundingClientRect();
-    if (tr.width <= 0 || tr.height <= 0) {
-      advancingRef.current = true;
-      onNext();
-      return;
-    }
-    const nb = nextBtnRef.current?.getBoundingClientRect();
-    const startX = nb ? nb.left + nb.width / 2 : bubbleLeft + bubbleW - 44;
-    const startY = nb ? nb.top + nb.height / 2 : bubbleTop + 160;
-    const destX = tr.left + tr.width / 2;
-    const destY = tr.top + tr.height / 2;
-
-    setAnimating(true);
-    advancingRef.current = true;
-    setCursor({ x: startX, y: startY, clicking: false, visible: true });
-
-    // ~1.5s 真实鼠标滑移 -> 停顿 -> 按下波纹 -> 真实点击目标按钮 -> 进入下一步
-    const t1 = window.setTimeout(() => {
-      setCursor({ x: destX, y: destY, clicking: false, visible: true });
-    }, 40);
-    const t2 = window.setTimeout(() => {
-      setCursor({ x: destX, y: destY, clicking: true, visible: true });
-    }, 1040);
-    const t3 = window.setTimeout(() => {
-      try {
-        targetEl.click();
-      } catch {
-        // 忽略无 DOM 事件环境
-      }
-    }, 1220);
-    const t4 = window.setTimeout(() => {
-      setCursor(null);
-      setAnimating(false);
-      onNext();
-    }, 1520);
-    timersRef.current = [t1, t2, t3, t4];
+    if (needsInteraction) return;
+    onNext();
   };
 
   // 4 块独立暗色遮罩围绕高亮区，确保抠空区 100% 可拖动、缩放、点击
@@ -205,14 +178,14 @@ export function TourOverlay({ steps, stepIndex, onNext, onSkip }: TourOverlayPro
         </>
       )}
 
-      {cursor?.visible && (
+      {hintPt && (
         <div
-          className={`pftour-cursor${cursor.clicking ? ' is-click' : ''}`}
-          style={{ transform: `translate(${cursor.x}px, ${cursor.y}px)` }}
+          className="pftour-hint-pointer"
+          style={{ left: hintPt.x, top: hintPt.y }}
           aria-hidden="true"
         >
-          {cursor.clicking && <span className="pftour-ripple" />}
-          <svg width="28" height="28" viewBox="0 0 24 24" fill="none">
+          <span className="pftour-hint-ring" />
+          <svg className="pftour-hint-arrow" width="28" height="28" viewBox="0 0 24 24" fill="none">
             <path
               d="M5 3L19 12L12.5 13.5L9.5 20L5 3Z"
               fill="#FAF7EE"
@@ -225,6 +198,7 @@ export function TourOverlay({ steps, stepIndex, onNext, onSkip }: TourOverlayPro
       )}
 
       <div
+        ref={bubbleRef}
         className="pftour-bubble"
         style={{
           left: bubbleLeft,
@@ -274,29 +248,19 @@ export function TourOverlay({ steps, stepIndex, onNext, onSkip }: TourOverlayPro
           <button
             type="button"
             className="pftour-skip"
-            disabled={animating}
-            onClick={() => {
-              clearTimers();
-              setCursor(null);
-              setAnimating(false);
-              advancingRef.current = false;
-              onSkip();
-            }}
+            onClick={onSkip}
           >
             跳过引导
           </button>
           <button
-            ref={nextBtnRef}
             type="button"
             className="pftour-next"
-            disabled={animating || needsInteraction}
+            disabled={needsInteraction}
             onClick={handleNextClick}
           >
-            {animating
-              ? '演示中…'
-              : needsInteraction
-                ? '先试着拖动地图'
-                : (step.nextLabel ?? (isLast ? '开始种花' : '下一步'))}
+            {needsInteraction
+              ? (step.pendingLabel ?? '请先完成上方操作')
+              : (step.nextLabel ?? (isLast ? '开始种花' : '下一步'))}
           </button>
         </div>
       </div>

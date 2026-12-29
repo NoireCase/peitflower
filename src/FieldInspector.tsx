@@ -733,7 +733,7 @@ export function FieldInspector({
                       <button
                         key={info.key}
                         type="button"
-                        className={`pffi-tile is-plant${info.blocked ? ' is-blocked' : ''}${isSpawnParent ? ' is-spawn-parent' : ''}${diffKind ? ` is-diff-${diffKind}` : ''}${selected ? ' is-selected' : ''}`}
+                        className={`pffi-tile is-plant${info.blocked ? ' is-blocked' : ''}${isBud && mode !== 'flowers' ? ' is-bud' : ''}${isSpawnParent ? ' is-spawn-parent' : ''}${diffKind ? ` is-diff-${diffKind}` : ''}${selected ? ' is-selected' : ''}`}
                         style={bgStyle}
                         title={`第${c + 1}列第${r + 1}行 · ${info.plant.id}（${stages[info.plant.stage]}） · ${roleTip}`}
                         onClick={() => onSelectCell?.(info.key)}
@@ -744,7 +744,7 @@ export function FieldInspector({
                         {diffKind === 'replace' && (
                           <span className="pffi-diff-badge is-replace"><ArrowRight size={9} strokeWidth={3} /></span>
                         )}
-                        {isBud && <em className="pffi-bud-badge">苞</em>}
+                        {isBud && mode === 'flowers' && <em className="pffi-bud-badge">苞</em>}
                         {mode === 'flowers' && info.cellRole === 'dye' && !isBud && (
                           <em className="pffi-role-badge is-dye">采</em>
                         )}
@@ -754,18 +754,23 @@ export function FieldInspector({
                         {mode === 'flowers' ? (
                           <Bloom id={info.plant.id} size={compact ? 22 : 30} />
                         ) : (
-                          <span className="pffi-name-pill">{shortFlowerName(info.plant.id)}</span>
+                          <span className={`pffi-name-pill${mode === 'text' ? ' is-text' : ''}`}>{shortFlowerName(info.plant.id)}</span>
                         )}
-                        {mode !== 'flowers' && (
-                          <span className="pffi-count-pill">
+                        {mode === 'text' && (info.blocked || isBud || info.cellRole === 'dye') && (
+                          <span className="pffi-count-pill is-text">
+                            {info.blocked ? '阻' : isBud ? '苞' : '采'}
+                          </span>
+                        )}
+                        {mode === 'heat' && (
+                          <span className="pffi-count-pill is-heat">
                             {info.blocked
-                              ? '受阻'
+                              ? '阻'
                               : info.cellRole === 'dye'
                                 ? '采'
                                 : info.cellRole === 'nursery'
                                   ? '育'
                                   : info.matureChecks === 0 && info.pendingChecks > 0
-                                    ? `待×${info.pendingChecks}`
+                                    ? `待${info.pendingChecks}`
                                     : `×${info.matureChecks}`}
                           </span>
                         )}
@@ -777,6 +782,51 @@ export function FieldInspector({
             })}
           </div>
         </div>
+        {hoveredSpawnInfo && hoveredSpawnInfo.predictions.length > 0 && (
+          <div className="pffi-spawn-tip" role="status" aria-live="polite">
+            <span className="pffi-spawn-tip-head">可能出苗</span>
+            <div className="pffi-spawn-tip-list">
+              {hoveredSpawnInfo.predictions.slice(0, 4).map((pr, idx) => (
+                <span key={`${pr.child}-${idx}`} className="pffi-spawn-tip-item">
+                  <Bloom id={pr.child} size={15} />
+                  <b>{pr.child}</b>
+                  <small>{shortFlowerName(pr.a)}×{shortFlowerName(pr.b)}{pr.pending ? ' · 待开' : ''}</small>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+        {mode === 'heat' && !(hoveredSpawnInfo && hoveredSpawnInfo.predictions.length > 0) && (report.histogram.length > 0 || report.dyeSummary.length > 0 || report.nurseryCount > 0) && (
+          <footer className="pffi-foot">
+            <span className="pffi-foot-label">热力分布</span>
+            <div className="pffi-hist">
+              {report.histogram.map((bin) => {
+                const hs = heatStyle(bin.checks, report.maxChecks);
+                return (
+                  <span key={bin.checks} className="pffi-bin">
+                    <em>×{bin.checks}</em>
+                    <i style={{ background: hs.background }} />
+                    <b>{bin.count}</b>
+                  </span>
+                );
+              })}
+              {report.dyeSummary.length > 0 && (
+                <span className="pffi-bin">
+                  <em>采</em>
+                  <i style={{ background: '#E3F1D1' }} />
+                  <b>{report.dyeSummary.reduce((n, d) => n + d.count, 0)}</b>
+                </span>
+              )}
+              {report.nurseryCount > 0 && (
+                <span className="pffi-bin">
+                  <em>育</em>
+                  <i style={{ background: '#FBF4D8' }} />
+                  <b>{report.nurseryCount}</b>
+                </span>
+              )}
+            </div>
+          </footer>
+        )}
         <div className="pffi-cam-bar" role="toolbar" aria-label="单田缩放与平移">
           <span className="pffi-cam-hint">右键拖动 · 滚轮缩放</span>
           <button type="button" aria-label="缩小" onClick={() => zoomAt(1 / 1.2)}>
@@ -799,53 +849,6 @@ export function FieldInspector({
           </button>
         </div>
       </div>
-
-      {hoveredSpawnInfo && hoveredSpawnInfo.predictions.length > 0 && (
-        <div className="pffi-spawn-tip" role="status" aria-live="polite">
-          <span className="pffi-spawn-tip-head">可能出苗</span>
-          <div className="pffi-spawn-tip-list">
-            {hoveredSpawnInfo.predictions.slice(0, 4).map((pr, idx) => (
-              <span key={`${pr.child}-${idx}`} className="pffi-spawn-tip-item">
-                <Bloom id={pr.child} size={15} />
-                <b>{pr.child}</b>
-                <small>{shortFlowerName(pr.a)}×{shortFlowerName(pr.b)}{pr.pending ? ' · 待开' : ''}</small>
-              </span>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {mode === 'heat' && (report.histogram.length > 0 || report.dyeSummary.length > 0 || report.nurseryCount > 0) && (
-        <footer className="pffi-foot">
-          <span className="pffi-foot-label">热力分布 · 株数</span>
-          <div className="pffi-hist">
-            {report.histogram.map((bin) => {
-              const hs = heatStyle(bin.checks, report.maxChecks);
-              return (
-                <span key={bin.checks} className="pffi-bin">
-                  <em>×{bin.checks}</em>
-                  <i style={{ background: hs.background }} />
-                  <b>{bin.count}</b>
-                </span>
-              );
-            })}
-            {report.dyeSummary.length > 0 && (
-              <span className="pffi-bin">
-                <em>采（日收）</em>
-                <i style={{ background: '#E3F1D1' }} />
-                <b>{report.dyeSummary.reduce((n, d) => n + d.count, 0)}</b>
-              </span>
-            )}
-            {report.nurseryCount > 0 && (
-              <span className="pffi-bin">
-                <em>育（待开）</em>
-                <i style={{ background: '#FBF4D8' }} />
-                <b>{report.nurseryCount}</b>
-              </span>
-            )}
-          </div>
-        </footer>
-      )}
     </section>
   );
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { fresh } from '../src/data';
+import { summarizeAdjustments } from '../src/adjustments';
 import { analyzeFieldHeatmap } from '../src/FieldInspector';
 import { FORMATION_CARDS } from '../src/FormationPicker';
 import { predictSpawnSlots } from '../src/spawnPredict';
@@ -204,5 +205,21 @@ describe('视图偏好持久化 (viewPrefs.ts)', () => {
     expect(loadViewPrefs(broken)).toEqual(DEFAULT_VIEW_PREFS);
     expect(() => saveViewPrefs(broken, DEFAULT_VIEW_PREFS)).not.toThrow();
     expect(patchViewPrefs(broken, { view: 'diff' }).view).toBe('diff');
+  });
+});
+
+describe('summarizeAdjustments 田名去重', () => {
+  it('非典型田 fieldCode 与 field.name 相同时不重复显示两次', () => {
+    const g = fresh().garden;
+    g.fields = [{ id: 'custom-3', name: '手绘花田·3', x: 1, y: 1, w: 6, h: 4, locked: false }];
+    const rows = summarizeAdjustments(g, {
+      name: '微调',
+      phase: 'daily',
+      layout: { '2,1': { id: '红帝王花', stage: 'plant' } },
+      groups: [],
+      warnings: [],
+      steps: [{ kind: 'move', from: '1,1', to: '2,1', plant: { id: '红帝王花', stage: 'plant' }, reason: '调整' }],
+    });
+    expect(rows[0]?.fieldLabel).toBe('手绘花田·3');
   });
 });

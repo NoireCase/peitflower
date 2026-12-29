@@ -336,4 +336,32 @@ describe('多阵型自动规划核心契约', () => {
     }
     expect(FORMATION_CARDS.filter((card) => card.recommended).map((card) => card.id)).toEqual(['optimal']);
   });
+
+  it('稀缺亲本星形包围阵：1 株稀缺亲本配 6 株常见亲本在 optimal/dense 下零受阻并最大化触发', () => {
+    const f: Field = { id: 'star', name: '星形田', x: 1, y: 1, w: 5, h: 3, locked: false };
+    const g = makeGarden([f], 'optimal');
+    putStock(g, '浅蓝冰凌花', 'plant', 1);
+    putStock(g, '白冰凌花', 'plant', 6);
+    const plan = planGarden(g, 'initial')[0]!;
+    expect(() => applyPlan(g, plan)).not.toThrow();
+    expect(Object.keys(plan.layout).length).toBe(7);
+    expect(plan.summary?.triggerPairs).toBeGreaterThanOrEqual(10);
+    expect(plan.summary?.spawnSpaces).toBeGreaterThanOrEqual(2);
+  });
+
+  it('共享亲本无冲突联合混排：冰凌花白枢纽同时驱动多条未解锁路线且零副产物', () => {
+    const f: Field = { id: 'hub', name: '冰凌枢纽田', x: 1, y: 1, w: 6, h: 4, locked: false };
+    const g = makeGarden([f], 'optimal');
+    g.album = [];
+    putStock(g, '白冰凌花', 'plant', 6);
+    putStock(g, '橙冰凌花', 'plant', 2);
+    putStock(g, '奶黄冰凌花', 'plant', 2);
+    putStock(g, '浅蓝冰凌花', 'plant', 2);
+    const plan = planGarden(g, 'initial')[0]!;
+    expect(() => applyPlan(g, plan)).not.toThrow();
+    const children = new Set(plan.groups.map((grp) => grp.child));
+    expect(children.has('寒霜冰凌花')).toBe(true);
+    expect(children.size).toBeGreaterThanOrEqual(2);
+    expect(plan.summary?.spawnSpaces).toBeGreaterThanOrEqual(2);
+  });
 });

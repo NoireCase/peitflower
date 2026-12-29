@@ -427,23 +427,22 @@
 
 .pfbg-slot {
   position: relative;
-  background: #FAF7EE;
+  background: #F4F1E6;
   border-radius: 18px;
   padding: 14px 15px;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  box-shadow: 0 2px 6px rgba(74, 70, 59, 0.04), inset 0 0 0 1.5px transparent;
+  box-shadow: 0 2px 6px rgba(74, 70, 59, 0.04), inset 0 0 0 1.5px rgba(215, 209, 191, 0.5);
 }
 
-.pfbg-slot.is-in-bag {
-  background: #FFFDF6;
-  box-shadow: 0 3px 10px rgba(196, 146, 36, 0.12), inset 0 0 0 2px #F0C654;
+.pfbg-slot.is-collected {
+  background: #FBF1CC;
+  box-shadow: 0 3px 10px rgba(196, 146, 36, 0.14), inset 0 0 0 1.5px #E8C152;
 }
 
 .pfbg-slot.is-locked .pfbg-bloom-wrap {
-  opacity: 0.68;
-  filter: grayscale(0.35);
+  opacity: 0.78;
 }
 
 /* 第 1 层：身份 */
@@ -462,6 +461,16 @@
   height: 48px;
   border-radius: 15px;
   background: #EFECE0;
+}
+
+.pfbg-bloom-wrap.is-gold {
+  background: linear-gradient(145deg, #FCE79A 0%, #F2CA5B 100%);
+  box-shadow: inset 0 0 0 1px rgba(204, 152, 24, 0.35);
+}
+
+.pfbg-bloom-wrap.is-purple {
+  background: linear-gradient(145deg, #EFE3FA 0%, #DFC8F4 100%);
+  box-shadow: inset 0 0 0 1px rgba(145, 96, 198, 0.28);
 }
 
 .pfbg-slot-name-wrap {
@@ -572,8 +581,11 @@
 }
 
 .pfbg-status-text b.is-bag-has {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: #F0C654;
+  color: #38352F;
   font-weight: 800;
-  color: #9A6610;
 }
 
 .pfbg-recipe-link {

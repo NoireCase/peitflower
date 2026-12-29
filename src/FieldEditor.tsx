@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Ban, Bookmark, ChevronDown, Eraser, Flower2, Lock, LockOpen, MousePointer2, Move, Redo2, Road, Scissors, Sprout, Square, Undo2, X } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
-import { Board } from './Board';
+import { Board, type BoardCamera } from './Board';
 import { empty, flowers, stages, today } from './data';
 import { currentGroups } from './inspection';
 import { changed } from './store';
@@ -126,6 +126,8 @@ export type FieldEditorProps = Props & {
   editToolsOpen?: boolean;
   onCloseEditTools?: () => void;
   onCameraInteract?: (kind: 'pan' | 'zoom') => void;
+  savedCamera?: BoardCamera | null;
+  onCameraChange?: (cam: BoardCamera) => void;
 };
 export function FieldEditor({
   s,
@@ -143,6 +145,8 @@ export function FieldEditor({
   editToolsOpen = false,
   onCloseEditTools,
   onCameraInteract,
+  savedCamera,
+  onCameraChange,
 }: FieldEditorProps) {
   const editable = view === 'actual', g = s.garden, fields = g.fields;
   const [tool, setTool] = useState<Tool>('inspect');
@@ -523,7 +527,8 @@ export function FieldEditor({
       <Board g={s.garden} plan={s.plans[s.selected]} view={view} only={only} pos={pos} borders={borders} categories={categories}
         groups={view === 'actual' ? currentGroups(s.garden) : (s.plans[s.selected]?.groups ?? [])}
         onCells={handleCells} onMove={handleMove} tool={view === 'actual' && editToolsOpen ? tool : 'inspect'}
-        onFocusField={onFocusField} onCameraInteract={onCameraInteract} />
+        onFocusField={onFocusField} onCameraInteract={onCameraInteract}
+        savedCamera={savedCamera} onCameraChange={onCameraChange} />
       {regionOpen && (
         <div className="pfe-drawer-backdrop" onClick={onRegionClose}>
           <aside className="pfe-drawer" role="dialog" aria-modal="true" aria-label="区域管理" onClick={e => e.stopPropagation()}>

@@ -6,6 +6,7 @@ import {
   BookOpen,
   Check,
   ChevronDown,
+  Home,
   LayoutGrid,
   Lock,
   LockOpen,
@@ -15,15 +16,16 @@ import {
   SlidersHorizontal,
   Sparkles,
   Target,
+  Undo2,
   X,
 } from 'lucide-react';
 import { Bloom, type Props } from './ui';
-import type { BoundaryMode, Formation, Garden, Group, Mode, Phase, Plan, Plant, Policy, Recipe, Rules, Stage, Step, Template, Tile } from './model';
+import type { BoardCamera } from './Board';
+import type { BoundaryMode, Formation, Garden, Group, Mode, Phase, Plan, Plant, Policy, Recipe, Rules, Save, Stage, Step, Template, Tile } from './model';
 import { flowers, isTerminalFlower, modes, quality, stages, today } from './data';
 import { inspectGarden } from './inspection';
 import { buildTasks, fieldCode, goalGroupsOf, policyFor, speciesOf } from './tasks';
-import { summarizeAdjustments } from './adjustments';
-import { changed, executeRecommendation, isDailyGainEntry } from './store';
+import { backupInitial, changed, confirmPlan, confirmPlanField, confirmPlanStep, executeRecommendation, isDailyGainEntry } from './store';
 import { FieldEditor } from './FieldEditor';
 import { FieldInspector, analyzeFieldHeatmap, shortFlowerName, type InspectorViewMode } from './FieldInspector';
 import { Diagnostics } from './PlanningTools';
@@ -70,19 +72,26 @@ function buildTourSteps(
     {
       targetSelector: '[data-tour="map-stage"]',
       title: `先看「${firstFieldName}」怎么摆`,
-      clickBeforeNextSelector: '[data-tour="back-to-overview"]',
+      pointToSelector: '[data-tour="back-to-overview"]',
+      waitForUserAction: true,
+      pendingLabel: '请点击左上角「返回全园」',
       bullets: [
         ['已按你的花朵自动规划好，优先帮你开', { hl: '金花和新图鉴' }, '。'],
         ['在', { hl: '判定热力' }, '里：颜色越深（黄→红→紫），代表周围出新花的机会越多。'],
         ['标着', { hl: '采' }, '的是多余普通花，负责每天摘花染色，不耽误杂交。'],
+        ['看完后请自己点击左上角', { hl: '返回全园' }, '进入全园总览。'],
       ],
     },
     {
       targetSelector: '[data-tour="map-stage"]',
       title: '全园怎么看、怎么操作',
-      clickBeforeNextSelector: '[data-tour="first-field-btn"]',
-      interactionPrompt: '试试看：在地图上按住鼠标右键拖动，或滚轮缩放',
-      interactionDoneLabel: '太棒了！地图操作已掌握',
+      pointToSelector: tourPanTried ? '[data-tour="first-field-btn"]' : undefined,
+      waitForUserAction: true,
+      pendingLabel: tourPanTried ? '再点任意一块农田进入' : '请先拖动地图，再点农田',
+      interactionPrompt: tourPanTried
+        ? '现在左键点击任意一块农田，进入它的单田大图'
+        : '试试看：按住鼠标右键拖动或滚轮缩放，再点任意一块农田',
+      interactionDoneLabel: '已掌握地图缩放，现在点任意一块农田进入吧',
       interactionCompleted: tourPanTried,
       bullets: [
         ['按住', { hl: '鼠标右键拖动' }, '地图，', { hl: '滚轮' }, '直接放大缩小。'],
@@ -92,11 +101,11 @@ function buildTourSteps(
     },
     {
       targetSelector: '[data-tour="side-panel"]',
-      title: hasPendingPlan ? '摆好一块打个勾，最后确认' : '这里看进度和培育目标',
+      title: hasPendingPlan ? '摆好一条就确认一条' : '这里看进度和培育目标',
       bullets: hasPendingPlan
         ? [
-            ['右侧', { hl: '按田块照着摆' }, '，每摆完一块就打个勾。'],
-            ['游戏里全部摆好后，点底部黄按钮', { hl: '确认生效' }, '才会更新手账和库存。'],
+            ['微调可', { hl: '逐条确认' }, '，全园重排可', { hl: '逐田确认' }, '，随时都能撤销。'],
+            ['点任意条目会自动跳到对应农田大图并高亮位置。'],
           ]
         : [
             ['右侧可切换', { hl: '进度 / 目标' }, '，随时掌握图鉴收集和培育方向。'],
@@ -106,6 +115,7 @@ function buildTourSteps(
     {
       targetSelector: '[data-tour="harvest-bar"]',
       title: '每天收新花从这里记',
+      align: 'right',
       bullets: [
         ['有昨日花苞开了就点', { hl: '昨日花苞已开花' }, '，收了新花点', { hl: '录入今日收获' }, '。'],
         ['桌面版还能直接点', { hl: '识图同步' }, '，扫完游戏背包自动记入。'],
@@ -115,6 +125,7 @@ function buildTourSteps(
     {
       targetSelector: '[data-tour="top-nav"]',
       title: '顶部只有 3 个常用入口',
+      align: 'center',
       nextLabel: '开始种花',
       bullets: [
         [{ hl: '问田' }, '：每天打卡、看农田和规划摆法。'],
@@ -245,8 +256,31 @@ type FieldBlockCard = {
   species: string[];
   targetChildren: string[];
   totalPlants: number;
+  pendingCells: number;
+  pulledHint: string;
   items: Array<{ id: string; stage: Stage; count: number }>;
 };
+
+function fieldDisplayLabel(g: Garden, field: Garden['fields'][number]): string {
+  const code = fieldCode(g, field);
+  return code === field.name ? field.name : `${code} ${field.name}`;
+}
+
+function stepCoordsLabel(g: Garden, st: Step): string {
+  if (st.kind === 'add') return `种到 ${localCoordLabel(g, st.to)}`;
+  if (st.kind === 'remove') return `从 ${localCoordLabel(g, st.from)} 收回背包`;
+  const fromField = fieldAtCoord(g.fields, st.from);
+  const toField = fieldAtCoord(g.fields, st.to);
+  const pf = parseKey(st.from);
+  const pt = parseKey(st.to);
+  if (fromField && toField && fromField.id === toField.id && pf && pt) {
+    return `${fieldDisplayLabel(g, fromField)} ${pf[1] - fromField.y + 1}行${pf[0] - fromField.x + 1}列 → ${pt[1] - toField.y + 1}行${pt[0] - toField.x + 1}列`;
+  }
+  return `${localCoordLabel(g, st.from)} → ${localCoordLabel(g, st.to)}`;
+}
+
+// 跨 Tab 切换（问田 ↔ 背包与图鉴 ↔ 设置）保留全园地图相机位置与缩放
+let savedOverviewCamera: BoardCamera | null = null;
 
 export function Planner(props: PlannerProps) {
   const { s, update, go, notify, generate, busy, autoOpenHarvest = false } = props;
@@ -280,10 +314,15 @@ export function Planner(props: PlannerProps) {
   const [fieldPickerQuery, setFieldPickerQuery] = useState('');
   const [formationOpen, setFormationOpen] = useState(false);
   const [doneFields, setDoneFields] = useState<Set<string>>(() => new Set());
+  const [sessionUndo, setSessionUndo] = useState<Array<{ label: string; prevSave: Save }>>([]);
   const [isoOpen, setIsoOpen] = useState(false);
   const [prodOpen, setProdOpen] = useState(false);
   const [inspectorMode, setInspectorMode] = useState<InspectorViewMode>(initialPrefs.inspectorMode);
   const [tourPanTried, setTourPanTried] = useState(false);
+  const [unstartedOpen, setUnstartedOpen] = useState(false);
+  const ownStepSaveRef = useRef<Save | null>(null);
+  const sessionBackedUpRef = useRef(false);
+  const awaitDailyEmptyNotifyRef = useRef(false);
   const [tourStep, setTourStep] = useState<number | null>(() => {
     const st = getStorage();
     if (g.fields.length === 0) return null;
@@ -363,19 +402,33 @@ export function Planner(props: PlannerProps) {
   }, [s.log, s.history]);
 
   useEffect(() => {
+    const isOwnStep = ownStepSaveRef.current === s;
+    if (isOwnStep) ownStepSaveRef.current = null;
     const plansChanged = plans !== prevPlans.current;
     const arrived = hasPlan && !prevHasPlan.current;
     prevPlans.current = plans;
     prevHasPlan.current = hasPlan;
     if (!hasPlan) {
+      awaitDailyEmptyNotifyRef.current = false;
       if (only) setOnly(false);
       setDoneFields(new Set());
+      if (!isOwnStep) {
+        setSessionUndo([]);
+        sessionBackedUpRef.current = false;
+      }
       setSideTab((cur) => (cur === 'adjust' ? 'overview' : cur));
       return;
     }
+    if (isOwnStep) return;
     if (arrived || plansChanged) {
       setDoneFields(new Set());
+      setSessionUndo([]);
+      sessionBackedUpRef.current = false;
       const cur = plans[Math.min(Math.max(s.selected, 0), plans.length - 1)];
+      if (awaitDailyEmptyNotifyRef.current && cur?.phase === 'daily') {
+        awaitDailyEmptyNotifyRef.current = false;
+        if (cur.steps.length === 0) notify('当前花田已是较优布局，今日无需调整');
+      }
       const nextView: View = cur?.phase === 'daily' ? 'diff' : 'plan';
       setView(nextView);
       patchViewPrefs(getStorage(), { view: nextView });
@@ -385,7 +438,7 @@ export function Planner(props: PlannerProps) {
         setSideTab((prev) => (prev === 'adjust' ? 'overview' : prev));
       }
     }
-  }, [plans, hasPlan, only, s.selected]);
+  }, [plans, hasPlan, only, s, s.selected, notify]);
 
   useEffect(() => {
     setDrawer(null);
@@ -516,21 +569,76 @@ export function Planner(props: PlannerProps) {
   }, [plan]);
 
   const cellSteps = showPlan && plan && pos ? plan.steps.filter((st) => st.from === pos || st.to === pos) : [];
-  const adjustments = useMemo(() => summarizeAdjustments(g, plan), [g, plan]);
 
-  // 全园重排：按农田分块施工卡（彻底替代 587 步单格流水账）
+  const planGainSummary = useMemo(() => {
+    if (!plan) return null;
+    const groupDelta = viewReport.groups.length - actualReport.groups.length;
+    const pendingDelta = viewReport.pending.length - actualReport.pending.length;
+    const addCount = steps.filter((st) => st.kind === 'add').length;
+    const moveCount = steps.filter((st) => st.kind === 'move').length;
+    const removeCount = steps.filter((st) => st.kind === 'remove').length;
+    const parts: string[] = [];
+    if (groupDelta > 0) parts.push(`新增 ${groupDelta} 组杂交`);
+    if (pendingDelta > 0) parts.push(`新增 ${pendingDelta} 组待开花`);
+    if (addCount > 0) parts.push(`补种 ${addCount} 株`);
+    if (moveCount > 0) parts.push(`移动 ${moveCount} 株`);
+    if (removeCount > 0) parts.push(`收回 ${removeCount} 株`);
+    const beforeByChild = new Map<string, number>();
+    for (const grp of actualReport.groups) beforeByChild.set(grp.child, (beforeByChild.get(grp.child) ?? 0) + 1);
+    for (const grp of actualReport.pending) beforeByChild.set(grp.child, (beforeByChild.get(grp.child) ?? 0) + 1);
+    const afterByChild = new Map<string, number>();
+    for (const grp of viewReport.groups) afterByChild.set(grp.child, (afterByChild.get(grp.child) ?? 0) + 1);
+    for (const grp of viewReport.pending) afterByChild.set(grp.child, (afterByChild.get(grp.child) ?? 0) + 1);
+    const qRank = (id: string): number => {
+      const q = quality(id);
+      return q === 'gold' ? 0 : q === 'purple' ? 1 : q === 'blue' ? 2 : 3;
+    };
+    const byChildDelta: Array<{ id: string; delta: number; unlocked: boolean }> = [];
+    for (const [id, after] of afterByChild) {
+      const d = after - (beforeByChild.get(id) ?? 0);
+      if (d > 0) byChildDelta.push({ id, delta: d, unlocked: albumSet.has(id) });
+    }
+    byChildDelta.sort((a, b) => Number(a.unlocked) - Number(b.unlocked) || qRank(a.id) - qRank(b.id) || b.delta - a.delta);
+    return {
+      groupDelta,
+      pendingDelta,
+      addCount,
+      moveCount,
+      removeCount,
+      byChildDelta: byChildDelta.slice(0, 6),
+      text: parts.length > 0 ? parts.join(' · ') : '当前布局已较优',
+    };
+  }, [plan, steps, actualReport.groups, actualReport.pending, viewReport.groups, viewReport.pending, albumSet]);
+
+  // 全园重排：按农田分块施工卡（真实对比 g.layout 与 plan.layout，刷新后进度不丢失）
   const fieldBlocks = useMemo<FieldBlockCard[]>(() => {
     if (!plan) return [];
     const blocks: FieldBlockCard[] = [];
+    const locks = new Set(g.locks);
     for (const f of g.fields) {
       const speciesSet = new Set<string>();
       const counts = new Map<string, { id: string; stage: Stage; count: number }>();
       let firstKey = '';
       let totalPlants = 0;
+      let pendingCells = 0;
+      const freed = new Map<string, number>();
+      const needed = new Map<string, number>();
       for (let r = 0; r < f.h; r += 1) {
         for (let c = 0; c < f.w; c += 1) {
           const k = `${f.x + c},${f.y + r}`;
           const pl = plan.layout[k];
+          const cur = g.layout[k];
+          if (!locks.has(k) && !g.tiles[k] && !samePlant(cur, pl)) {
+            pendingCells += 1;
+            if (cur) {
+              const ck = `${cur.id}\u0000${cur.stage}`;
+              freed.set(ck, (freed.get(ck) ?? 0) + 1);
+            }
+            if (pl) {
+              const pk = `${pl.id}\u0000${pl.stage}`;
+              needed.set(pk, (needed.get(pk) ?? 0) + 1);
+            }
+          }
           if (!pl) continue;
           if (!firstKey) firstKey = k;
           totalPlants += 1;
@@ -542,7 +650,15 @@ export function Planner(props: PlannerProps) {
           else counts.set(ck, { id: pl.id, stage: pl.stage, count: 1 });
         }
       }
-      if (totalPlants === 0) continue;
+      if (totalPlants === 0 && pendingCells === 0) continue;
+      let pullQty = 0;
+      for (const [pk, need] of needed) {
+        const sep = pk.indexOf('\u0000');
+        const id = pk.slice(0, sep);
+        const st = pk.slice(sep + 1) as Stage;
+        const bag = (g.stock[id]?.[st] ?? 0) + (freed.get(pk) ?? 0);
+        if (need > bag) pullQty += need - bag;
+      }
       const items = [...counts.values()].sort(
         (a, b) => b.count - a.count || a.id.localeCompare(b.id, 'zh-Hans-CN'),
       );
@@ -556,6 +672,8 @@ export function Planner(props: PlannerProps) {
         species: [...speciesSet],
         targetChildren,
         totalPlants,
+        pendingCells,
+        pulledHint: pullQty > 0 ? `需从其他未确认田调来 ${pullQty} 株` : '',
         items,
       });
     }
@@ -601,13 +719,73 @@ export function Planner(props: PlannerProps) {
     };
   }, [albumSet]);
 
-  const topTasks = useMemo(() => {
+  const tomorrowTargets = useMemo(() => {
+    const agg = new Map<string, {
+      id: string;
+      curCount: number;
+      pendCount: number;
+      fieldIds: Set<string>;
+      samplePos: string;
+    }>();
+    const record = (grp: Group, isPending: boolean) => {
+      const rec = agg.get(grp.child) ?? {
+        id: grp.child,
+        curCount: 0,
+        pendCount: 0,
+        fieldIds: new Set<string>(),
+        samplePos: grp.space || grp.a,
+      };
+      if (isPending) rec.pendCount += 1;
+      else rec.curCount += 1;
+      const fld = fieldAtCoord(g.fields, grp.a);
+      if (fld) rec.fieldIds.add(fld.id);
+      if (!rec.samplePos) rec.samplePos = grp.space || grp.a;
+      agg.set(grp.child, rec);
+    };
+    for (const grp of actualReport.groups) record(grp, false);
+    for (const grp of actualReport.pending) record(grp, true);
+    const qRank = (id: string): number => {
+      const q = quality(id);
+      return q === 'gold' ? 0 : q === 'purple' ? 1 : q === 'blue' ? 2 : 3;
+    };
+    return [...agg.values()]
+      .map((item) => ({
+        ...item,
+        unlocked: albumSet.has(item.id),
+        q: quality(item.id),
+        fieldNames: [...item.fieldIds]
+          .map((fid) => g.fields.find((f) => f.id === fid)?.name ?? '')
+          .filter(Boolean),
+      }))
+      .sort(
+        (a, b) =>
+          Number(a.unlocked) - Number(b.unlocked) ||
+          qRank(a.id) - qRank(b.id) ||
+          b.curCount - a.curCount ||
+          b.pendCount - a.pendCount,
+      );
+  }, [actualReport.groups, actualReport.pending, g.fields, albumSet]);
+
+  const unstartedTargets = useMemo(() => {
+    const activeIds = new Set(tomorrowTargets.map((item) => item.id));
     const list = buildTasks(g, actualReport.groups);
-    return list
-      .filter((t) => !t.unlocked || t.spaces > 0 || t.current > 0 || (t.missingParents?.length ?? 0) > 0)
-      .sort((a, b) => Number(a.unlocked) - Number(b.unlocked) || b.priority - a.priority)
-      .slice(0, 6);
-  }, [g, actualReport.groups]);
+    const seen = new Set<string>();
+    const out: Array<{ id: string; recipeText: string; missing: string[] }> = [];
+    const qRank = (id: string): number => {
+      const q = quality(id);
+      return q === 'gold' ? 0 : q === 'purple' ? 1 : q === 'blue' ? 2 : 3;
+    };
+    for (const t of list) {
+      if (t.unlocked || activeIds.has(t.child) || seen.has(t.child)) continue;
+      seen.add(t.child);
+      out.push({
+        id: t.child,
+        recipeText: t.self ? `${t.a} ×2` : `${t.a} × ${t.b}`,
+        missing: t.missingParents ?? [],
+      });
+    }
+    return out.sort((a, b) => qRank(a.id) - qRank(b.id));
+  }, [g, actualReport.groups, tomorrowTargets]);
 
   const goalGroups = goalGroupsOf(g);
 
@@ -649,24 +827,125 @@ export function Planner(props: PlannerProps) {
 
   const handleDismissPlan = () => {
     if (!plan) return;
+    if (sessionUndo.length > 0) {
+      if (!window.confirm('还有未确认的调整，确定结束并收起剩余清单吗？（已确认的部分会保留）')) return;
+    }
     update({ ...s, plans: [], selected: 0, checked: [] });
     setDoneFields(new Set());
+    setSessionUndo([]);
+    sessionBackedUpRef.current = false;
     setOnly(false);
     setView('actual');
     patchViewPrefs(getStorage(), { view: 'actual', sideTab: 'overview' });
     setSideTab('overview');
   };
 
-  const handleConfirmOneClick = async () => {
-    if (!plan) return;
-    if (steps.length === 0) return;
+  const handleConfirmSingleStep = async (stepIndex: number) => {
+    if (!plan || busy) return;
+    const step = plan.steps[stepIndex];
+    if (!step) return;
     try {
-      if (!(await executeRecommendation(s, (message) => window.confirm(message), props.commit))) return;
+      const needBackup = !sessionBackedUpRef.current;
+      const next = confirmPlanStep(s, stepIndex, { backup: needBackup });
+      ownStepSaveRef.current = next;
+      const ok = await props.commit(next, needBackup && plan.phase === 'initial' ? s : undefined);
+      if (!ok) {
+        ownStepSaveRef.current = null;
+        return;
+      }
+      if (needBackup) sessionBackedUpRef.current = true;
+      const actionLabel = step.kind === 'add' ? '种下' : step.kind === 'remove' ? '收回' : '移动';
+      setSessionUndo((prev) => [...prev, { label: `${actionLabel} ${step.plant.id}`, prevSave: s }]);
+      const rem = next.plans[0]?.steps ?? [];
+      if (rem.length === 0) {
+        setView('actual');
+        patchViewPrefs(getStorage(), { view: 'actual', sideTab: 'overview' });
+        setSideTab('overview');
+        notify('全部微调步骤已完成');
+      } else {
+        const nextStep = rem[Math.min(stepIndex, rem.length - 1)]!;
+        focusStep(nextStep);
+        notify(`已确认：${actionLabel} ${step.plant.id}（剩余 ${rem.length} 步）`);
+      }
+    } catch (err) {
+      ownStepSaveRef.current = null;
+      notify(err instanceof Error && err.message ? err.message : '确认此步失败');
+    }
+  };
+
+  const handleConfirmFieldBlock = async (fieldId: string) => {
+    if (!plan || busy) return;
+    const field = g.fields.find((f) => f.id === fieldId);
+    if (!field) return;
+    try {
+      const needBackup = !sessionBackedUpRef.current;
+      const { save: next, pulledFrom } = confirmPlanField(s, fieldId, { backup: needBackup });
+      ownStepSaveRef.current = next;
+      const ok = await props.commit(next, needBackup && plan.phase === 'initial' ? s : undefined);
+      if (!ok) {
+        ownStepSaveRef.current = null;
+        return;
+      }
+      if (needBackup) sessionBackedUpRef.current = true;
+      setSessionUndo((prev) => [...prev, { label: `确认 ${field.name}`, prevSave: s }]);
+      const pullNote = pulledFrom.length > 0
+        ? `（已从 ${Array.from(new Set(pulledFrom.map((p) => p.fieldName))).join('、')} 调拨 ${pulledFrom.reduce((n, p) => n + p.qty, 0)} 株）`
+        : '';
+      if (!next.plans.length) {
+        setDoneFields(new Set());
+        setView('actual');
+        patchViewPrefs(getStorage(), { view: 'actual', sideTab: 'overview' });
+        setSideTab('overview');
+        notify(`「${field.name}」已生效，全园重排全部完成${pullNote}`);
+      } else {
+        notify(`「${field.name}」已生效${pullNote}`);
+      }
+    } catch (err) {
+      ownStepSaveRef.current = null;
+      notify(err instanceof Error && err.message ? err.message : '确认此田失败');
+    }
+  };
+
+  const handleUndoLastConfirm = async () => {
+    if (busy || sessionUndo.length === 0) return;
+    const last = sessionUndo[sessionUndo.length - 1]!;
+    ownStepSaveRef.current = last.prevSave;
+    const ok = await props.commit(last.prevSave);
+    if (!ok) {
+      ownStepSaveRef.current = null;
+      return;
+    }
+    setSessionUndo((prev) => prev.slice(0, -1));
+    setView(last.prevSave.plans[0]?.phase === 'daily' ? 'diff' : 'plan');
+    setSideTab('adjust');
+    notify(`已撤销：${last.label}`);
+  };
+
+  const handleConfirmAllRemaining = async () => {
+    if (!plan || busy || steps.length === 0) return;
+    const addN = steps.filter((st) => st.kind === 'add').length;
+    const moveN = steps.filter((st) => st.kind === 'move').length;
+    const remN = steps.filter((st) => st.kind === 'remove').length;
+    const label = plan.phase === 'initial' ? '全园重排' : '今日微调';
+    const msg = `确认一次性应用剩余 ${steps.length} 步（${label}）？\n新增 ${addN} 株，移动 ${moveN} 株，回收 ${remN} 株。\n执行前会自动在历史快照中留一份备份。`;
+    if (!window.confirm(msg)) return;
+    try {
+      let ok = false;
+      if (plan.phase === 'initial') {
+        ok = await executeRecommendation(s, () => true, props.commit);
+      } else {
+        const prepared = sessionBackedUpRef.current ? s : backupInitial(s);
+        const next = confirmPlan(prepared);
+        ok = await props.commit(next);
+      }
+      if (!ok) return;
       setDoneFields(new Set());
+      setSessionUndo([]);
+      sessionBackedUpRef.current = false;
       setView('actual');
       patchViewPrefs(getStorage(), { view: 'actual', sideTab: 'overview' });
       setSideTab('overview');
-      notify(plan.phase === 'initial' ? '全园新摆法已生效并存档' : '今日微调已确认生效');
+      notify(plan.phase === 'initial' ? '全园新摆法已生效并存档' : '今日微调已全部确认生效');
     } catch (err) {
       notify(err instanceof Error && err.message ? err.message : '确认生效失败');
     }
@@ -701,6 +980,7 @@ export function Planner(props: PlannerProps) {
     if (targets === undefined) delete nextGarden.targets;
     else nextGarden.targets = targets;
     setFormationOpen(false);
+    awaitDailyEmptyNotifyRef.current = phase === 'daily';
     setView(phase === 'daily' ? 'diff' : 'plan');
     generate({ ...changed(s, nextGarden), selected: 0, checked: [] }, phase);
   };
@@ -711,9 +991,14 @@ export function Planner(props: PlannerProps) {
     notify(`已切换阵型：${formationCardOf(next).name}`);
   };
 
-  const focusStep = (step: Step | undefined) => {
+  const focusStep = (step: Step | undefined, side: 'from' | 'to' = 'to') => {
     if (!step) return;
-    setPos(step.kind === 'remove' ? (step.from ?? '') : (step.to ?? step.from ?? ''));
+    const key = side === 'from'
+      ? (step.from ?? step.to ?? '')
+      : (step.kind === 'remove' ? (step.from ?? '') : (step.to ?? step.from ?? ''));
+    const owner = fieldAtCoord(g.fields, key);
+    if (owner) selectField(owner.id);
+    setPos(key);
     setView(plan?.phase === 'daily' ? 'diff' : 'plan');
   };
 
@@ -755,7 +1040,7 @@ export function Planner(props: PlannerProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasPendingPlan, g.fields.length]);
 
-  // 引导联动：第 1 步定位第一块待摆田（判定热力）→ 第 2 步全园总览（练习拖动/缩放）→ 第 3/4/5 步回到第一块待摆田
+  // 引导联动：第 1 步定位第一块待摆田（判定热力）→ 第 2 步全园总览（等待玩家自己点田）→ 第 3 步保留玩家自己选中的田
   useEffect(() => {
     if (tourStep === null) return;
     if (tourStep === 0 && firstPendingFieldId) {
@@ -765,8 +1050,10 @@ export function Planner(props: PlannerProps) {
       setTourPanTried(false);
       setEditToolsOpen(false);
       selectField(null, false);
-    } else if (tourStep >= 2 && firstPendingFieldId) {
-      selectField(firstPendingFieldId, false);
+    } else if (tourStep >= 2) {
+      if (focusedFieldId === null && firstPendingFieldId) {
+        selectField(firstPendingFieldId, false);
+      }
       setInspectorMode('flowers');
       if (tourStep === 2 && hasPendingPlan) setSideTab('adjust');
     }
@@ -928,6 +1215,15 @@ export function Planner(props: PlannerProps) {
                     <ArrowRight size={13} />
                   </button>
                 </div>
+                <button
+                  type="button"
+                  className={`pfwt-home-btn${focusedFieldId === null ? ' is-active' : ''}`}
+                  aria-label="返回全园总览"
+                  title={focusedFieldId === null ? '当前已在全园总览' : '返回全园总览'}
+                  onClick={() => selectField(null)}
+                >
+                  <Home size={14} />
+                </button>
               </div>
             )}
 
@@ -1074,11 +1370,18 @@ export function Planner(props: PlannerProps) {
                 mode={inspectorMode}
                 onModeChange={changeInspectorMode}
                 showBack={g.fields.length > 1}
-                onBack={() => selectField(null)}
+                onBack={() => {
+                  selectField(null);
+                  if (tourStep === 0) setTourStep(1);
+                }}
                 selectedPos={pos}
                 onSelectCell={setPos}
-                done={plan?.phase === 'initial' ? doneFields.has(focusedField.id) : undefined}
-                onToggleDone={plan?.phase === 'initial' ? () => toggleDoneField(focusedField.id) : undefined}
+                done={plan?.phase === 'initial' ? (fieldBlocks.find((b) => b.fieldId === focusedField.id)?.pendingCells ?? 0) === 0 : undefined}
+                onToggleDone={plan?.phase === 'initial' ? () => {
+                  const blk = fieldBlocks.find((b) => b.fieldId === focusedField.id);
+                  if (blk && blk.pendingCells > 0) void handleConfirmFieldBlock(focusedField.id);
+                  else toggleDoneField(focusedField.id);
+                } : undefined}
                 fieldPositionLabel={g.fields.length > 1 ? `${focusedIdx + 1}/${g.fields.length}` : undefined}
                 onPrevField={
                   g.fields.length > 1 && g.fields.length <= 6
@@ -1108,11 +1411,18 @@ export function Planner(props: PlannerProps) {
                 categories={boardCategories}
                 regionOpen={drawer === 'region'}
                 onRegionClose={() => setDrawer(null)}
-                onFocusField={(fid) => selectField(fid)}
+                onFocusField={(fid) => {
+                  selectField(fid);
+                  if (tourStep === 1) setTourStep(2);
+                }}
                 editToolsOpen={editToolsOpen}
                 onCloseEditTools={() => setEditToolsOpen(false)}
                 onCameraInteract={() => {
                   if (tourStep === 1) setTourPanTried(true);
+                }}
+                savedCamera={savedOverviewCamera}
+                onCameraChange={(cam) => {
+                  savedOverviewCamera = cam;
                 }}
               />
             )}
@@ -1202,55 +1512,115 @@ export function Planner(props: PlannerProps) {
 
             <div className="pfwt-side-scroll">
               {sideTab === 'targets' ? (
-                <section className="pfwt-box">
-                  <div className="pfwt-box-head">
-                    <h2>
-                      <Target size={15} />
-                      重点培育目标
-                    </h2>
-                    <button
-                      type="button"
-                      className="pfwt-link-sm"
-                      onClick={() => {
-                        setDrawerTab('rules');
-                        setDrawer('settings');
-                      }}
-                    >
-                      目标 {goalGroups} 组
-                    </button>
-                  </div>
-                  {topTasks.length > 0 ? (
-                    <ul className="pfwt-side-tasks">
-                      {topTasks.map((t) => {
-                        const goal = Math.max(1, t.goal ?? goalGroups);
-                        const pct = Math.min(100, Math.round((t.current / goal) * 100));
-                        const missing = t.missingParents ?? [];
-                        return (
-                          <li key={t.id}>
-                            <Bloom id={t.child} size={26} />
-                            <div className="pfwt-task-body">
-                              <div className="pfwt-task-line">
-                                <strong>{t.child}</strong>
-                                <span>{t.self ? `${t.a} ×2` : `${t.a} × ${t.b}`}</span>
-                              </div>
-                              <div className="pfwt-task-meta">
-                                <div className="pfwt-mini-track">
-                                  <i style={{ width: `${pct}%` }} />
+                <>
+                  <section className="pfwt-box">
+                    <div className="pfwt-box-head">
+                      <h2>
+                        <Target size={15} />
+                        明天有望出
+                      </h2>
+                      <span className="pfwt-tag-muted">
+                        {tomorrowTargets.filter((t) => !t.unlocked).length} 种未收
+                      </span>
+                    </div>
+                    {tomorrowTargets.length > 0 ? (
+                      <>
+                        <p className="pfwt-target-summary">
+                          正在冲 <b>{tomorrowTargets.filter((t) => !t.unlocked).length}</b> 种未解锁花 · 共{' '}
+                          <b>{actualReport.groups.length}</b> 组
+                          {actualReport.pending.length > 0 ? ` · 待开 ${actualReport.pending.length} 组` : ''}
+                        </p>
+                        <ul className="pfwt-side-tasks">
+                          {tomorrowTargets.map((item) => {
+                            const fldId = [...item.fieldIds][0];
+                            return (
+                              <li key={item.id}>
+                                <button
+                                  type="button"
+                                  className={`pfwt-target-btn${!item.unlocked ? ' is-new' : ''}`}
+                                  onClick={() => {
+                                    if (fldId) selectField(fldId);
+                                    if (item.samplePos) setPos(item.samplePos);
+                                    setView('actual');
+                                  }}
+                                >
+                                  <span className={`pfwt-bloom-chip${item.q === 'gold' ? ' is-gold' : item.q === 'purple' ? ' is-purple' : ''}`}>
+                                    <Bloom id={item.id} size={26} />
+                                  </span>
+                                  <div className="pfwt-task-body">
+                                    <div className="pfwt-task-line">
+                                      <strong>{item.id}</strong>
+                                      <span className="pfwt-target-badges">
+                                        {(item.q === 'gold' || item.q === 'purple' || item.q === 'blue') && (
+                                          <em className={`pfwt-q is-${item.q}`}>
+                                            {item.q === 'gold' ? '金' : item.q === 'purple' ? '紫' : '蓝'}
+                                          </em>
+                                        )}
+                                        <em className={`pfwt-q${item.unlocked ? ' is-muted' : ' is-gold'}`}>
+                                          {item.unlocked ? '已收' : '未收'}
+                                        </em>
+                                      </span>
+                                    </div>
+                                    <div className="pfwt-task-meta">
+                                      <small>
+                                        {item.curCount > 0 ? `正在杂交 ${item.curCount} 组` : '等待开花'}
+                                        {item.pendCount > 0 && item.curCount > 0 ? ` · 待开 ${item.pendCount} 组` : item.pendCount > 0 ? `（${item.pendCount} 组）` : ''}
+                                      </small>
+                                      {item.fieldNames.length > 0 && (
+                                        <span className="pfwt-target-field">
+                                          {item.fieldNames[0]}{item.fieldNames.length > 1 ? ` 等${item.fieldNames.length}田` : ''}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                </button>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </>
+                    ) : (
+                      <p className="pfwt-empty">当前田里还没有正在杂交的组合，点「今日微调」看看吧。</p>
+                    )}
+                  </section>
+
+                  {unstartedTargets.length > 0 && (
+                    <section className="pfwt-box">
+                      <button
+                        type="button"
+                        className="pfwt-fold-head"
+                        aria-expanded={unstartedOpen}
+                        onClick={() => setUnstartedOpen((v) => !v)}
+                      >
+                        <span>暂未开跑的未解锁花（{unstartedTargets.length} 种）</span>
+                        <ChevronDown size={15} className={unstartedOpen ? 'is-open' : undefined} />
+                      </button>
+                      {unstartedOpen && (
+                        <ul className="pfwt-side-tasks">
+                          {unstartedTargets.map((item) => {
+                            const q = quality(item.id);
+                            return (
+                              <li key={item.id} className="pfwt-unstarted-row">
+                                <span className={`pfwt-bloom-chip${q === 'gold' ? ' is-gold' : q === 'purple' ? ' is-purple' : ''}`}>
+                                  <Bloom id={item.id} size={22} />
+                                </span>
+                                <div className="pfwt-task-body">
+                                  <div className="pfwt-task-line">
+                                    <strong>{item.id}</strong>
+                                    <span>{item.recipeText}</span>
+                                  </div>
+                                  {item.missing.length > 0 && (
+                                    <em className="pfwt-miss-pill">缺：{item.missing.join('、')}</em>
+                                  )}
                                 </div>
-                                <small>{t.current}/{goal} 组</small>
-                                {missing.length > 0 && (
-                                  <em className="pfwt-miss-pill">缺：{missing.join('、')}</em>
-                                )}
-                              </div>
-                            </div>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  ) : (
-                    <p className="pfwt-empty">暂无待培育目标，录入收获后会自动推荐。</p>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </section>
                   )}
-                </section>
+                </>
               ) : plan && steps.length > 0 && sideTab === 'adjust' ? (
                 <>
                   <section className="pfwt-box">
@@ -1281,74 +1651,112 @@ export function Planner(props: PlannerProps) {
                     <div className="pfwt-mini-stats">
                       <div>
                         <span>杂交</span>
-                        <b>{viewReport.groups.length} 组</b>
+                        <b>
+                          {viewReport.groups.length} 组
+                          {planGainSummary && planGainSummary.groupDelta > 0 && (
+                            <em className="pfwt-gain-up"> +{planGainSummary.groupDelta}</em>
+                          )}
+                        </b>
                       </div>
                       <div>
                         <span>待开花</span>
-                        <b>{viewReport.pending.length} 组</b>
+                        <b>
+                          {viewReport.pending.length} 组
+                          {planGainSummary && planGainSummary.pendingDelta > 0 && (
+                            <em className="pfwt-gain-up"> +{planGainSummary.pendingDelta}</em>
+                          )}
+                        </b>
                       </div>
                       <div>
                         <span>生花位</span>
                         <b>{plan.summary?.spawnSpaces ?? viewReport.metrics.spaces} 格</b>
                       </div>
                     </div>
+                    {planGainSummary && (
+                      <div className="pfwt-gain-box">
+                        <p className="pfwt-gain-note">本次变动：{planGainSummary.text}</p>
+                        {planGainSummary.byChildDelta.length > 0 && (
+                          <div className="pfwt-gain-chips">
+                            {planGainSummary.byChildDelta.map((it) => (
+                              <span key={it.id} className={`pfwt-gain-chip${!it.unlocked ? ' is-new' : ''}`}>
+                                <Bloom id={it.id} size={14} />
+                                {shortFlowerName(it.id)}{speciesOf(it.id).slice(0, 2)} +{it.delta}组
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </section>
 
                   {plan.phase === 'daily' ? (
                     <section className="pfwt-box">
                       <div className="pfwt-box-head">
-                        <h2>今日要动这 {steps.length} 处</h2>
-                        <span className="pfwt-tag-muted">预览中</span>
+                        <h2>待确认 {steps.length} 步</h2>
+                        {sessionUndo.length > 0 && (
+                          <span className="pfwt-tag-muted">已确认 {sessionUndo.length} 步</span>
+                        )}
                       </div>
-                      {adjustments.length > 0 && adjustments.length <= 12 ? (
-                        <ul className="pfwt-step-list">
-                          {adjustments.map((grp) => (
-                            <li key={grp.key}>
+                      <ul className="pfwt-step-list">
+                        {steps.map((st, idx) => {
+                          const act = st.kind === 'add' ? '新增' : st.kind === 'remove' ? '移除' : '移动';
+                          const fromF = st.kind === 'move' ? fieldAtCoord(g.fields, st.from) : undefined;
+                          const toF = st.kind === 'move' ? fieldAtCoord(g.fields, st.to) : undefined;
+                          const crossField = Boolean(fromF && toF && fromF.id !== toF.id);
+                          const isActive = Boolean(
+                            pos && (pos === st.to || pos === st.from),
+                          );
+                          return (
+                            <li key={`${st.kind}-${st.from ?? ''}-${st.to ?? ''}-${idx}`} className={`pfwt-step-card${isActive ? ' is-active' : ''}`}>
                               <button
                                 type="button"
-                                onClick={() => focusStep(plan.steps[grp.stepIndexes[0] ?? 0])}
+                                className="pfwt-step-main"
+                                onClick={() => focusStep(st)}
                               >
-                                <span className={`pfwt-act is-${grp.action}`}>{grp.action}</span>
-                                <strong>{grp.flower} ×{grp.count}</strong>
-                                <span className="pfwt-step-where">{grp.fieldLabel} {grp.positions}</span>
+                                <div className="pfwt-step-top">
+                                  <span className={`pfwt-act is-${act}`}>{act}</span>
+                                  <Bloom id={st.plant.id} size={18} />
+                                  <strong>
+                                    {st.plant.id}
+                                    {st.plant.stage === 'bud' && <em className="pfwt-step-bud">苞</em>}
+                                  </strong>
+                                </div>
+                                <span className="pfwt-step-where">{stepCoordsLabel(g, st)}</span>
                               </button>
+                              <div className="pfwt-step-ops">
+                                {crossField && (
+                                  <div className="pfwt-step-jump">
+                                    <button type="button" onClick={() => focusStep(st, 'from')}>看起点</button>
+                                    <button type="button" onClick={() => focusStep(st, 'to')}>看终点</button>
+                                  </div>
+                                )}
+                                <button
+                                  type="button"
+                                  className="pfwt-step-confirm"
+                                  disabled={busy}
+                                  onClick={() => void handleConfirmSingleStep(idx)}
+                                >
+                                  确认
+                                </button>
+                              </div>
                             </li>
-                          ))}
-                        </ul>
-                      ) : (
-                        <ul className="pfwt-step-list">
-                          {steps.slice(0, 12).map((st, idx) => (
-                            <li key={idx}>
-                              <button type="button" onClick={() => focusStep(st)}>
-                                <span className="pfwt-step-text">{localStepText(g, st)}</span>
-                              </button>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
+                          );
+                        })}
+                      </ul>
                     </section>
                   ) : (
                     <section className="pfwt-box">
                       <div className="pfwt-box-head">
-                        <h2>按田块照着摆</h2>
+                        <h2>逐田确认</h2>
                         <span className="pfwt-tag-muted">
-                          {doneFields.size}/{fieldBlocks.length} 块
+                          {fieldBlocks.filter((b) => b.pendingCells === 0).length}/{fieldBlocks.length} 块
                         </span>
                       </div>
                       <ul className="pfwt-block-list">
                         {fieldBlocks.map((blk) => {
-                          const done = doneFields.has(blk.fieldId);
+                          const done = blk.pendingCells === 0;
                           return (
                             <li key={blk.fieldId} className={`pfwt-block-card${done ? ' is-done' : ''}`}>
-                              <button
-                                type="button"
-                                className="pfwt-block-check"
-                                aria-pressed={done}
-                                aria-label={`标记 ${blk.name} 已摆好`}
-                                onClick={() => toggleDoneField(blk.fieldId)}
-                              >
-                                {done && <Check size={13} />}
-                              </button>
                               <button
                                 type="button"
                                 className="pfwt-block-main"
@@ -1364,13 +1772,16 @@ export function Planner(props: PlannerProps) {
                                     {blk.name}
                                     {blk.species.length > 0 && ` · ${blk.species.slice(0, 2).join('/')}`}
                                   </strong>
-                                  <span className="pfwt-block-detail-cta">详解</span>
+                                  <span className="pfwt-block-detail-cta">看大图</span>
                                 </div>
                                 {blk.targetChildren.length > 0 && (
                                   <div className="pfwt-block-goal">
                                     培育：{blk.targetChildren.slice(0, 3).join('、')}
                                     {blk.targetChildren.length > 3 ? ` 等${blk.targetChildren.length}种` : ''}
                                   </div>
+                                )}
+                                {blk.pulledHint && !done && (
+                                  <div className="pfwt-block-pull">{blk.pulledHint}</div>
                                 )}
                                 <div className="pfwt-block-species">
                                   {blk.items.slice(0, 4).map((it) => (
@@ -1384,6 +1795,21 @@ export function Planner(props: PlannerProps) {
                                     <span className="pfwt-block-more">+{blk.items.length - 4}</span>
                                   )}
                                 </div>
+                              </button>
+                              <button
+                                type="button"
+                                className={`pfwt-block-apply${done ? ' is-done' : ''}`}
+                                disabled={busy || done}
+                                onClick={() => void handleConfirmFieldBlock(blk.fieldId)}
+                              >
+                                {done ? (
+                                  <>
+                                    <Check size={13} />
+                                    <span>已生效</span>
+                                  </>
+                                ) : (
+                                  <span>确认此田</span>
+                                )}
                               </button>
                             </li>
                           );
@@ -1407,7 +1833,9 @@ export function Planner(props: PlannerProps) {
                           const q = quality(item.id);
                           return (
                             <li key={`${item.id}-${item.stage}`}>
-                              <Bloom id={item.id} size={22} />
+                              <span className={`pfwt-mini-bloom${q === 'gold' ? ' is-gold' : q === 'purple' ? ' is-purple' : ''}`}>
+                                <Bloom id={item.id} size={20} />
+                              </span>
                               <strong>{item.id}</strong>
                               <span className={`pfwt-q is-${q}`}>{q === 'gold' ? '金' : '紫'}</span>
                               <b>×{item.qty}</b>
@@ -1640,7 +2068,9 @@ export function Planner(props: PlannerProps) {
                           const q = quality(item.id);
                           return (
                             <li key={`${item.id}-${item.stage}`}>
-                              <Bloom id={item.id} size={20} />
+                              <span className={`pfwt-mini-bloom${q === 'gold' ? ' is-gold' : q === 'purple' ? ' is-purple' : ''}`}>
+                                <Bloom id={item.id} size={18} />
+                              </span>
                               <strong>{item.id}</strong>
                               <span className={`pfwt-q is-${q}`}>{q === 'gold' ? '金' : '紫'}</span>
                               <b>×{item.qty}</b>
@@ -1663,16 +2093,27 @@ export function Planner(props: PlannerProps) {
                     disabled={busy}
                     onClick={handleDismissPlan}
                   >
-                    收起
+                    {sessionUndo.length > 0 ? '结束剩余' : '收起'}
                   </button>
+                  {sessionUndo.length > 0 && (
+                    <button
+                      type="button"
+                      className="pfwt-undo-btn"
+                      disabled={busy}
+                      onClick={() => void handleUndoLastConfirm()}
+                      title={`撤销：${sessionUndo[sessionUndo.length - 1]?.label ?? ''}`}
+                    >
+                      <Undo2 size={14} />
+                      <span>撤销</span>
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className="primary pfwt-confirm-btn"
+                    className="pfwt-confirm-all-link"
                     disabled={busy}
-                    onClick={handleConfirmOneClick}
+                    onClick={() => void handleConfirmAllRemaining()}
                   >
-                    <Check size={16} />
-                    {plan.phase === 'initial' ? '已在游戏摆好 · 确认生效' : '已在游戏微调 · 确认生效'}
+                    确认剩余全部
                   </button>
                 </div>
               </footer>

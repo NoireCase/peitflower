@@ -375,6 +375,7 @@
 }
 
 .pfb-nav-inline {
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 3px;
@@ -389,6 +390,7 @@
 }
 
 .pfb-nav-btn {
+  flex: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -405,6 +407,7 @@
   border: 0;
   border-radius: 999px;
   cursor: pointer;
+  white-space: nowrap;
 }
 .pfb-nav-btn:hover { background: #4E4A42; color: #FFFFFF; }
 .pfb-nav-btn:focus-visible { outline: 2px solid #F0C654; outline-offset: 1px; }

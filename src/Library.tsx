@@ -5,6 +5,7 @@ import {
   BookOpen,
   Download,
   FlaskConical,
+  HelpCircle,
   History as HistoryIcon,
   Plus,
   RotateCcw,
@@ -68,12 +69,27 @@ export function RecipeCatalog({
   notify,
   species = '全部',
   query = '',
-}: Pick<Props, 's' | 'update' | 'notify'> & { species?: string; query?: string }) {
+  adding,
+  onAddingChange,
+  hideHeader = false,
+}: Pick<Props, 's' | 'update' | 'notify'> & {
+  species?: string;
+  query?: string;
+  adding?: boolean;
+  onAddingChange?: (open: boolean) => void;
+  hideHeader?: boolean;
+}) {
   const g = s.garden;
-  const [addingRecipe, setAddingRecipe] = useState(false);
+  const [innerAdding, setInnerAdding] = useState(false);
+  const addingRecipe = adding ?? innerAdding;
+  const setAddingRecipe = (next: boolean) => {
+    if (onAddingChange) onAddingChange(next);
+    else setInnerAdding(next);
+  };
   const [rA, setRA] = useState(flowers[0]?.id ?? '');
   const [rB, setRB] = useState(flowers[1]?.id ?? flowers[0]?.id ?? '');
   const [rChild, setRChild] = useState(flowers[0]?.id ?? '');
+  const albumSet = useMemo(() => new Set(g.album), [g.album]);
 
   const filteredRecipes = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -135,18 +151,20 @@ export function RecipeCatalog({
   };
 
   return (
-    <section className="pflb-recipe-box">
-      <div className="pflb-recipe-head">
-        <span>共 {filteredRecipes.length} 条配方</span>
-        <button
-          type="button"
-          className="primary"
-          onClick={() => setAddingRecipe((v) => !v)}
-        >
-          <Plus size={14} />
-          新增自定义配方
-        </button>
-      </div>
+    <section className={hideHeader ? 'pflb-recipe-plain' : 'pflb-recipe-box'}>
+      {!hideHeader && (
+        <div className="pflb-recipe-head">
+          <span>共 {filteredRecipes.length} 条配方</span>
+          <button
+            type="button"
+            className="primary"
+            onClick={() => setAddingRecipe(!addingRecipe)}
+          >
+            <Plus size={14} />
+            新增自定义配方
+          </button>
+        </div>
+      )}
 
       {addingRecipe && (
         <div className="pflb-add-recipe">
@@ -173,46 +191,113 @@ export function RecipeCatalog({
         </div>
       )}
 
-      <div className="pflb-recipe-list">
-        {filteredRecipes.map((r) => {
-          const rKey = recipeKey(r.a, r.b, r.child);
-          const sp = speciesOf(r.child) || speciesOf(r.a);
-          return (
-            <div key={`${rKey}-${r.status}`} className={`pflb-recipe-row${r.enabled ? '' : ' is-off'}`}>
-              <span className="pflb-r-species">{sp}</span>
-              <div className="pflb-r-formula">
-                <Bloom id={r.a} size={22} />
-                <span>{r.a}</span>
-                <em>×</em>
-                <Bloom id={r.b} size={22} />
-                <span>{r.b}</span>
-                <em>→</em>
-                <Bloom id={r.child} size={22} />
-                <strong>{r.child}</strong>
-              </div>
-              <div className="pflb-r-actions">
-                {r.status === 'custom' && (
-                  <button
-                    type="button"
-                    className="pflb-del-btn"
-                    aria-label="删除自定义配方"
-                    onClick={() => deleteCustomRecipe(rKey)}
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className={`pflb-toggle-pill${r.enabled ? ' is-on' : ''}`}
-                  onClick={() => toggleRecipe(rKey)}
-                >
-                  {r.enabled ? '已启用' : '已停用'}
-                </button>
-              </div>
-            </div>
-          );
-        })}
-      </div>
+      {(() => {
+        const groupsMap = new Map<string, Recipe[]>();
+        for (const r of filteredRecipes) {
+          const sp = speciesOf(r.child) || speciesOf(r.a) || '其他';
+          const arr = groupsMap.get(sp) ?? [];
+          arr.push(r);
+          groupsMap.set(sp, arr);
+        }
+        const orderedSpecies = [
+          ...SPECIES_LIST.filter((sp) => groupsMap.has(sp)),
+          ...Array.from(groupsMap.keys()).filter((sp) => !SPECIES_LIST.includes(sp)),
+        ];
+        return (
+          <div className="pflb-recipe-groups">
+            {orderedSpecies.map((sp) => {
+              const items = groupsMap.get(sp) ?? [];
+              const repId = items[0]?.child ?? flowers.find((f) => f.species === sp)?.id ?? '';
+              return (
+                <section key={sp} className="pflb-recipe-section">
+                  <div className="pflb-rg-divider">
+                    <span className="pflb-rg-line" aria-hidden="true" />
+                    <span className="pflb-rg-title">
+                      {repId && <Bloom id={repId} size={20} />}
+                      <strong>{sp}</strong>
+                      <small>{items.length} 条</small>
+                    </span>
+                    <span className="pflb-rg-line" aria-hidden="true" />
+                  </div>
+                  <div className="pflb-recipe-grid">
+                    {items.map((r) => {
+                      const rKey = recipeKey(r.a, r.b, r.child);
+                      const q = quality(r.child);
+                      const term = isTerminalFlower(r.child);
+                      const unlocked = albumSet.has(r.child);
+                      const qtyA = parentTotal(g, r.a);
+                      const qtyB = parentTotal(g, r.b);
+                      const ready = r.a === r.b ? qtyA >= 2 : qtyA >= 1 && qtyB >= 1;
+                      return (
+                        <article key={`${rKey}-${r.status}`} className={`pflb-recipe-card${r.enabled ? '' : ' is-off'}${unlocked ? ' is-collected' : ' is-missing'}`}>
+                          <div className="pflb-rc-top">
+                            <div className={`pflb-rc-bloom${q === 'gold' ? ' is-gold' : q === 'purple' ? ' is-purple' : ''}`}>
+                              <Bloom id={r.child} size={40} />
+                            </div>
+                            <div className="pflb-rc-title">
+                              <strong>{r.child}</strong>
+                              <div className="pflb-rc-meta">
+                                {(term || q === 'gold' || q === 'purple' || q === 'blue') && (
+                                  <em className={`pflb-q is-${q}`}>
+                                    {term ? (q === 'gold' ? '金' : '紫') : q === 'gold' ? '金' : q === 'purple' ? '紫' : '蓝'}
+                                  </em>
+                                )}
+                                <em className={`pflb-rc-album${unlocked ? ' is-on' : ''}`}>
+                                  {unlocked ? '已收' : '未收'}
+                                </em>
+                                <em className={`pflb-rc-ready${ready ? ' is-ready' : ''}`}>
+                                  {ready ? '齐全' : '缺亲本'}
+                                </em>
+                              </div>
+                            </div>
+                            <div className="pflb-rc-actions">
+                              {r.status === 'custom' && (
+                                <button
+                                  type="button"
+                                  className="pflb-del-btn"
+                                  aria-label="删除自定义配方"
+                                  onClick={() => deleteCustomRecipe(rKey)}
+                                >
+                                  <Trash2 size={13} />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className={`pflb-toggle-pill${r.enabled ? ' is-on' : ''}`}
+                                onClick={() => toggleRecipe(rKey)}
+                              >
+                                {r.enabled ? '启用' : '停用'}
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="pflb-rc-formula">
+                            <span className="pflb-rc-parent">
+                              <Bloom id={r.a} size={18} />
+                              <span>{r.a}</span>
+                            </span>
+                            {r.a === r.b ? (
+                              <em className="pflb-rc-times">×2</em>
+                            ) : (
+                              <>
+                                <em className="pflb-rc-times">×</em>
+                                <span className="pflb-rc-parent">
+                                  <Bloom id={r.b} size={18} />
+                                  <span>{r.b}</span>
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                </section>
+              );
+            })}
+          </div>
+        );
+      })()}
       <AttributionFooter />
     </section>
   );
@@ -223,13 +308,34 @@ export function FlowerDetailModal({
   update,
   notify,
   flowerId,
+  showSeeds = false,
   onClose,
-}: Pick<Props, 's' | 'update' | 'notify'> & { flowerId: string; onClose: () => void }) {
+}: Pick<Props, 's' | 'update' | 'notify'> & {
+  flowerId: string;
+  showSeeds?: boolean;
+  onClose: () => void;
+}) {
   const g = s.garden;
   const flower = flowers.find((f) => f.id === flowerId);
   if (!flower) return null;
   const albumSet = new Set(g.album);
   const selectedRecipes = g.recipes.filter((r) => r.child === flower.id);
+  const plantedCount = Object.values(g.layout).reduce(
+    (sum, pl) => sum + (pl && pl.id === flower.id ? 1 : 0),
+    0,
+  );
+  const row = g.stock[flower.id];
+  const statBoxes: Array<{ label: string; value: number }> = [
+    { label: '在田', value: plantedCount },
+    { label: '包里花株', value: row?.plant ?? 0 },
+    { label: '包里花苞', value: row?.bud ?? 0 },
+  ];
+  if (showSeeds || (row?.seedling ?? 0) > 0) {
+    statBoxes.push({ label: stages.seedling, value: row?.seedling ?? 0 });
+  }
+  if (showSeeds || (row?.seed ?? 0) > 0) {
+    statBoxes.push({ label: stages.seed, value: row?.seed ?? 0 });
+  }
   const setPriorityTarget = () => {
     update(changed(s, { ...g, mode: 'target', target: flower.id }));
     notify(`已将「${flower.id}」设为优先目标`);
@@ -246,7 +352,9 @@ export function FlowerDetailModal({
       >
         <header className="pflb-modal-head">
           <div className="pflb-modal-title">
-            <Bloom id={flower.id} size={46} />
+            <div className={`pflb-modal-bloom${quality(flower.id) === 'gold' ? ' is-gold' : quality(flower.id) === 'purple' ? ' is-purple' : ''}`}>
+              <Bloom id={flower.id} size={44} />
+            </div>
             <div>
               <h2>{flower.id}</h2>
               <span>
@@ -291,10 +399,10 @@ export function FlowerDetailModal({
           )}
 
           <div className="pflb-modal-stock">
-            {(['plant', 'bud', 'seedling', 'seed'] as const).map((st) => (
-              <div key={st}>
-                <span>{stages[st]}</span>
-                <b>{g.stock[flower.id]?.[st] ?? 0}</b>
+            {statBoxes.map((box) => (
+              <div key={box.label}>
+                <span>{box.label}</span>
+                <b>{box.value}</b>
               </div>
             ))}
           </div>
@@ -514,6 +622,35 @@ export type SettingsProps = Props & {
   defaultExpandHistory?: boolean;
 };
 
+function SettingHelpTip({ label, lines }: { label: string; lines: readonly string[] }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <span
+      className="pfst-help-wrap"
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => setOpen(false)}
+    >
+      <button
+        type="button"
+        className="pfst-help-btn"
+        aria-label={`${label}说明`}
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        onBlur={() => setOpen(false)}
+      >
+        <HelpCircle size={15} />
+      </button>
+      {open && (
+        <span className="pfst-help-pop" role="tooltip">
+          {lines.map((line, i) => (
+            <span key={i} className="pfst-help-line">{line}</span>
+          ))}
+        </span>
+      )}
+    </span>
+  );
+}
+
 export function Settings({
   s,
   update,
@@ -725,7 +862,17 @@ export function Settings({
 
         <div className="pfst-row">
           <div className="pfst-row-label">
-            <strong>目标组数</strong>
+            <strong className="pfst-label-with-help">
+              目标组数
+              <SettingHelpTip
+                label="目标组数"
+                lines={[
+                  '什么是 1 组：一对相邻亲本 + 1 个共用出苗空位 = 1 组杂交机会。',
+                  '调大 vs 调小：默认 5 组较均衡；调大会把地集中给少数未解锁花加速出花，调小则会同时铺开更多品种。',
+                  '不会浪费空地：这只是优先分配目标而非上限，达标后剩余空地仍会自动扩繁或补种普通染色花，前置亲本也会按需多留。',
+                ]}
+              />
+            </strong>
             <span>每种未完成花卉争取同时杂交的组数</span>
           </div>
           <div className="pfst-slider-wrap">
@@ -773,6 +920,7 @@ export function Settings({
         <div className="pfst-row">
           <div className="pfst-row-label">
             <strong>使用社区配方</strong>
+            <span>关闭后将停用全部内置配方，仅保留自定义配方</span>
           </div>
           <input
             type="checkbox"
@@ -785,7 +933,13 @@ export function Settings({
 
         <div className="pfst-row">
           <div className="pfst-row-label">
-            <strong>每日参考上限（蓝 / 紫 / 金）</strong>
+            <strong className="pfst-label-with-help">
+              每日参考上限（蓝 / 紫 / 金）
+              <SettingHelpTip
+                label="每日参考上限"
+                lines={['仅作为估算参数参考，不会限制实际排布组数；留空表示不设上限。']}
+              />
+            </strong>
           </div>
           <div className="pfst-caps">
             <input

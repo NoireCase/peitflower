@@ -1,6 +1,6 @@
 [package]
 name = "peitflower"
-version = "0.2.1"
+version = "0.2.2"
 license = "AGPL-3.0-only"
 description = "Peitflower desktop client for Petit Planet"
 authors = ["peitflower"]
